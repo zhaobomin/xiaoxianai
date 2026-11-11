@@ -1,0 +1,300 @@
+{
+  "date": "2026-11-08",
+  "requests": 38,
+  "outcomes": {
+    "ok": 38
+  },
+  "latest_subjects": [
+    {
+      "subject": 1,
+      "directory_count": 29,
+      "wrong_directory_count": 17,
+      "samples": [
+        {
+          "number": "2.3",
+          "score": 1,
+          "full": 2,
+          "stem_images": 0,
+          "answer_images": 1,
+          "knowledge_count": 0,
+          "solution_resources": 0,
+          "text_answer_present": false,
+          "student_text_present": false
+        },
+        {
+          "number": "2.6",
+          "score": 4,
+          "full": 5,
+          "stem_images": 0,
+          "answer_images": 1,
+          "knowledge_count": 0,
+          "solution_resources": 0,
+          "text_answer_present": false,
+          "student_text_present": false
+        }
+      ]
+    },
+    {
+      "subject": 2,
+      "directory_count": 28,
+      "wrong_directory_count": 9,
+      "samples": [
+        {
+          "number": "1.6",
+          "score": 0,
+          "full": 4,
+          "stem_images": 0,
+          "answer_images": 1,
+          "knowledge_count": 0,
+          "solution_resources": 0,
+          "text_answer_present": false,
+          "student_text_present": false
+        },
+        {
+          "number": "1.12",
+          "score": 0,
+          "full": 5,
+          "stem_images": 0,
+          "answer_images": 1,
+          "knowledge_count": 0,
+          "solution_resources": 0,
+          "text_answer_present": false,
+          "student_text_present": false
+        }
+      ]
+    },
+    {
+      "subject": 3,
+      "directory_count": 95,
+      "wrong_directory_count": 29,
+      "samples": [
+        {
+          "number": "1.4",
+          "score": 0,
+          "full": 1,
+          "stem_images": 1,
+          "answer_images": 1,
+          "knowledge_count": 0,
+          "solution_resources": 0,
+          "text_answer_present": true,
+          "student_text_present": true
+        },
+        {
+          "number": "1.6",
+          "score": 0,
+          "full": 1,
+          "stem_images": 1,
+          "answer_images": 1,
+          "knowledge_count": 0,
+          "solution_resources": 0,
+          "text_answer_present": true,
+          "student_text_present": true
+        }
+      ]
+    },
+    {
+      "subject": 4,
+      "directory_count": 29,
+      "wrong_directory_count": 6,
+      "samples": [
+        {
+          "number": "1.6",
+          "score": 0,
+          "full": 2,
+          "stem_images": 1,
+          "answer_images": 1,
+          "knowledge_count": 3,
+          "solution_resources": 1,
+          "text_answer_present": false,
+          "student_text_present": false
+        },
+        {
+          "number": "2.12",
+          "score": 5,
+          "full": 8,
+          "stem_images": 1,
+          "answer_images": 1,
+          "knowledge_count": 3,
+          "solution_resources": 1,
+          "text_answer_present": false,
+          "student_text_present": false
+        }
+      ]
+    },
+    {
+      "subject": 5,
+      "directory_count": 51,
+      "wrong_directory_count": 15,
+      "samples": [
+        {
+          "number": "1.2",
+          "score": 1,
+          "full": 2,
+          "stem_images": 1,
+          "answer_images": 1,
+          "knowledge_count": 0,
+          "solution_resources": 1,
+          "text_answer_present": false,
+          "student_text_present": false
+        },
+        {
+          "number": "1.5",
+          "score": 1,
+          "full": 2,
+          "stem_images": 1,
+          "answer_images": 1,
+          "knowledge_count": 2,
+          "solution_resources": 1,
+          "text_answer_present": false,
+          "student_text_present": false
+        }
+      ]
+    },
+    {
+      "subject": 6,
+      "directory_count": 48,
+      "wrong_directory_count": 8,
+      "samples": [
+        {
+          "number": "1.4",
+          "score": 0,
+          "full": 2,
+          "stem_images": 1,
+          "answer_images": 1,
+          "knowledge_count": 0,
+          "solution_resources": 1,
+          "text_answer_present": true,
+          "student_text_present": true
+        },
+        {
+          "number": "2.16",
+          "score": 0,
+          "full": 2,
+          "stem_images": 1,
+          "answer_images": 1,
+          "knowledge_count": 3,
+          "solution_resources": 1,
+          "text_answer_present": false,
+          "student_text_present": false
+        }
+      ]
+    },
+    {
+      "subject": 7,
+      "directory_count": 44,
+      "wrong_directory_count": 10,
+      "samples": [
+        {
+          "number": "1.4.3",
+          "score": 0,
+          "full": 1,
+          "stem_images": 0,
+          "answer_images": 1,
+          "knowledge_count": 0,
+          "solution_resources": 0,
+          "text_answer_present": false,
+          "student_text_present": false
+        },
+        {
+          "number": "1.7",
+          "score": 0,
+          "full": 3,
+          "stem_images": 0,
+          "answer_images": 1,
+          "knowledge_count": 0,
+          "solution_resources": 0,
+          "text_answer_present": true,
+          "student_text_present": true
+        }
+      ]
+    },
+    {
+      "subject": 8,
+      "directory_count": 42,
+      "wrong_directory_count": 16,
+      "samples": [
+        {
+          "number": "1.5",
+          "score": 1,
+          "full": 4,
+          "stem_images": 0,
+          "answer_images": 1,
+          "knowledge_count": 0,
+          "solution_resources": 0,
+          "text_answer_present": false,
+          "student_text_present": false
+        },
+        {
+          "number": "1.6",
+          "score": 2,
+          "full": 6,
+          "stem_images": 0,
+          "answer_images": 1,
+          "knowledge_count": 0,
+          "solution_resources": 0,
+          "text_answer_present": false,
+          "student_text_present": false
+        }
+      ]
+    },
+    {
+      "subject": 9,
+      "directory_count": 46,
+      "wrong_directory_count": 14,
+      "samples": [
+        {
+          "number": "1.2",
+          "score": 0,
+          "full": 2,
+          "stem_images": 0,
+          "answer_images": 1,
+          "knowledge_count": 0,
+          "solution_resources": 0,
+          "text_answer_present": true,
+          "student_text_present": true
+        },
+        {
+          "number": "1.3",
+          "score": 0,
+          "full": 2,
+          "stem_images": 0,
+          "answer_images": 1,
+          "knowledge_count": 0,
+          "solution_resources": 0,
+          "text_answer_present": true,
+          "student_text_present": true
+        }
+      ]
+    }
+  ],
+  "images_verification": [
+    {
+      "subject": 1,
+      "kind": "answer_paths",
+      "status": 200,
+      "bytes": 9450,
+      "type": "application/octet-stream"
+    },
+    {
+      "subject": 4,
+      "kind": "question_paths",
+      "status": 200,
+      "bytes": 382782,
+      "type": "image/png"
+    },
+    {
+      "subject": 4,
+      "kind": "answer_paths",
+      "status": 200,
+      "bytes": 4195,
+      "type": "application/octet-stream"
+    },
+    {
+      "subject": 4,
+      "kind": "solution",
+      "status": 200,
+      "bytes": 5803,
+      "type": "image/png"
+    }
+  ]
+}

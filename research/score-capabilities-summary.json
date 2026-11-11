@@ -1,0 +1,251 @@
+[
+  {
+    "sample": "paper_1",
+    "status_fields": [
+      "test_info",
+      "progress_info",
+      "wrong_count"
+    ],
+    "knowledge_count": 0,
+    "difficulty": true,
+    "distribution": true,
+    "class_bins_total": 44,
+    "grade_bins_total": 704
+  },
+  {
+    "sample": "paper_2",
+    "status_fields": [
+      "test_info",
+      "progress_info",
+      "wrong_count"
+    ],
+    "knowledge_count": 28,
+    "difficulty": true,
+    "distribution": true,
+    "class_bins_total": 44,
+    "grade_bins_total": 441
+  },
+  {
+    "sample": "paper_3",
+    "status_fields": [
+      "test_info",
+      "progress_info",
+      "wrong_count"
+    ],
+    "knowledge_count": 0,
+    "difficulty": true,
+    "distribution": true,
+    "class_bins_total": 44,
+    "grade_bins_total": 704
+  },
+  {
+    "sample": "paper_4",
+    "status_fields": [
+      "test_info",
+      "progress_info",
+      "wrong_count"
+    ],
+    "knowledge_count": 37,
+    "difficulty": true,
+    "distribution": true,
+    "class_bins_total": 44,
+    "grade_bins_total": 441
+  },
+  {
+    "sample": "paper_5",
+    "status_fields": [
+      "test_info",
+      "progress_info",
+      "wrong_count"
+    ],
+    "knowledge_count": 0,
+    "difficulty": true,
+    "distribution": true,
+    "class_bins_total": 44,
+    "grade_bins_total": 703
+  },
+  {
+    "sample": "paper_6",
+    "status_fields": [
+      "test_info",
+      "progress_info",
+      "wrong_count"
+    ],
+    "knowledge_count": 44,
+    "difficulty": true,
+    "distribution": true,
+    "class_bins_total": 44,
+    "grade_bins_total": 440
+  },
+  {
+    "sample": "paper_7",
+    "status_fields": [
+      "test_info",
+      "progress_info",
+      "wrong_count",
+      "grade_degree_score",
+      "grade_degree",
+      "grade_degrees",
+      "class_degree_score",
+      "class_degree",
+      "class_degrees"
+    ],
+    "knowledge_count": 33,
+    "difficulty": true,
+    "distribution": true,
+    "class_bins_total": 44,
+    "grade_bins_total": 704
+  },
+  {
+    "sample": "paper_8",
+    "status_fields": [
+      "test_info",
+      "progress_info",
+      "wrong_count",
+      "grade_degree_score",
+      "grade_degree",
+      "grade_degrees",
+      "class_degree_score",
+      "class_degree",
+      "class_degrees"
+    ],
+    "knowledge_count": 31,
+    "difficulty": true,
+    "distribution": true,
+    "class_bins_total": 44,
+    "grade_bins_total": 432
+  },
+  {
+    "sample": "paper_9",
+    "status_fields": [
+      "test_info",
+      "progress_info",
+      "wrong_count",
+      "grade_degree_score",
+      "grade_degree",
+      "grade_degrees",
+      "class_degree_score",
+      "class_degree",
+      "class_degrees"
+    ],
+    "knowledge_count": 33,
+    "difficulty": true,
+    "distribution": true,
+    "class_bins_total": 44,
+    "grade_bins_total": 441
+  },
+  {
+    "sample": "paper_10",
+    "status_fields": [
+      "test_info",
+      "progress_info",
+      "wrong_count",
+      "grade_degree_score",
+      "grade_degree",
+      "grade_degrees",
+      "class_degree_score",
+      "class_degree",
+      "class_degrees"
+    ],
+    "knowledge_count": 46,
+    "difficulty": true,
+    "distribution": true,
+    "class_bins_total": 44,
+    "grade_bins_total": 703
+  },
+  {
+    "sample": "paper_11",
+    "status_fields": [
+      "test_info",
+      "progress_info",
+      "wrong_count",
+      "grade_degree_score",
+      "grade_degree",
+      "grade_degrees",
+      "class_degree_score",
+      "class_degree",
+      "class_degrees"
+    ],
+    "knowledge_count": 47,
+    "difficulty": true,
+    "distribution": true,
+    "class_bins_total": 44,
+    "grade_bins_total": 441
+  },
+  {
+    "sample": "paper_12",
+    "status_fields": [
+      "test_info",
+      "progress_info",
+      "wrong_count",
+      "grade_degree_score",
+      "grade_degree",
+      "grade_degrees",
+      "class_degree_score",
+      "class_degree",
+      "class_degrees"
+    ],
+    "knowledge_count": 39,
+    "difficulty": true,
+    "distribution": true,
+    "class_bins_total": 44,
+    "grade_bins_total": 703
+  },
+  {
+    "sample": "paper_13",
+    "status_fields": [
+      "test_info",
+      "progress_info",
+      "wrong_count",
+      "grade_degree_score",
+      "grade_degree",
+      "grade_degrees",
+      "class_degree_score",
+      "class_degree",
+      "class_degrees"
+    ],
+    "knowledge_count": 0,
+    "difficulty": true,
+    "distribution": true,
+    "class_bins_total": 44,
+    "grade_bins_total": 703
+  },
+  {
+    "sample": "paper_14",
+    "status_fields": [
+      "test_info",
+      "progress_info",
+      "wrong_count",
+      "grade_degree_score",
+      "grade_degree",
+      "grade_degrees",
+      "class_degree_score",
+      "class_degree",
+      "class_degrees"
+    ],
+    "knowledge_count": 0,
+    "difficulty": true,
+    "distribution": true,
+    "class_bins_total": 44,
+    "grade_bins_total": 702
+  },
+  {
+    "sample": "paper_15",
+    "status_fields": [
+      "test_info",
+      "progress_info",
+      "wrong_count",
+      "grade_degree_score",
+      "grade_degree",
+      "grade_degrees",
+      "class_degree_score",
+      "class_degree",
+      "class_degrees"
+    ],
+    "knowledge_count": 0,
+    "difficulty": true,
+    "distribution": true,
+    "class_bins_total": 44,
+    "grade_bins_total": 703
+  }
+]

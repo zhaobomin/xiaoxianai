@@ -1,0 +1,55 @@
+{
+  "paper_name": "str",
+  "question_number": "str",
+  "question_type": "int",
+  "right_answer": "str",
+  "student_answer": "str",
+  "full_mark": "int",
+  "score": "int",
+  "knowledge": {
+    "count": 3,
+    "sample": [
+      "str"
+    ]
+  },
+  "question_paths": {
+    "count": 1,
+    "sample": [
+      "str"
+    ]
+  },
+  "answer_paths": {
+    "count": 1,
+    "sample": [
+      "str"
+    ]
+  },
+  "details": {
+    "number": "str",
+    "full_marks": "int",
+    "score": "int",
+    "marker": {
+      "count": 0,
+      "sample": []
+    }
+  },
+  "best_paths": {
+    "count": 1,
+    "sample": [
+      "str"
+    ]
+  },
+  "is_optional": "int",
+  "ques_name": "str",
+  "solution_urls": {
+    "1.1": {
+      "count": 1,
+      "sample": [
+        {
+          "format": "str",
+          "url": "str"
+        }
+      ]
+    }
+  }
+}

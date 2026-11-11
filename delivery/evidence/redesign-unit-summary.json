@@ -1,0 +1,46 @@
+{
+  "devicesAndConfigurations" : [
+    {
+      "device" : {
+        "architecture" : "arm64",
+        "deviceId" : "4696FAEB-697E-4405-A4B9-A93F8F1BDE14",
+        "deviceName" : "iPhone 16 Pro",
+        "modelName" : "iPhone 16 Pro",
+        "osBuildNumber" : "22E238",
+        "osVersion" : "18.4",
+        "platform" : "iOS Simulator"
+      },
+      "expectedFailures" : 0,
+      "failedTests" : 0,
+      "passedTests" : 82,
+      "skippedTests" : 0,
+      "testPlanConfiguration" : {
+        "configurationId" : "1",
+        "configurationName" : "Test Scheme Action"
+      }
+    }
+  ],
+  "environmentDescription" : "XiaoXian · Built with macOS 26.2",
+  "expectedFailures" : 0,
+  "failedTests" : 0,
+  "finishTime" : 1794104840.617,
+  "passedTests" : 82,
+  "result" : "Passed",
+  "skippedTests" : 0,
+  "startTime" : 1794104831.841,
+  "statistics" : [
+
+  ],
+  "testFailures" : [
+
+  ],
+  "title" : "Test - XiaoXian",
+  "topInsights" : [
+    {
+      "category" : "Longest Test Runs",
+      "impact" : "9% of duration",
+      "text" : "1 longest test run with outlier durations exceeding 0.13s (three standard deviations)"
+    }
+  ],
+  "totalTestCount" : 82
+}

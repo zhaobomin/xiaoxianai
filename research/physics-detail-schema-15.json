@@ -1,0 +1,77 @@
+{
+  "paper_name": "str",
+  "question_number": "str",
+  "question_type": "int",
+  "right_answer": "str",
+  "student_answer": "str",
+  "full_mark": "int",
+  "score": "int",
+  "knowledge": {
+    "count": 0,
+    "sample": []
+  },
+  "question_paths": {
+    "count": 1,
+    "sample": [
+      "str"
+    ]
+  },
+  "answer_paths": {
+    "count": 1,
+    "sample": [
+      "str"
+    ]
+  },
+  "details": {
+    "number": "str",
+    "full_marks": "int",
+    "score": "int",
+    "mark_status": "int",
+    "update_time": "str",
+    "judge": "int",
+    "judge_score": "NoneType",
+    "extra_judge": "int",
+    "extra_judge_score": "NoneType",
+    "sub_scores": "NoneType",
+    "name": "NoneType",
+    "extra_name": "NoneType",
+    "abnormal": "int",
+    "abnormal_processed": "NoneType",
+    "quality_check_user_name": "NoneType",
+    "check_type": "NoneType",
+    "quality_check_score": "NoneType",
+    "quality_check_time": "NoneType",
+    "marker": {
+      "count": 1,
+      "sample": [
+        {
+          "score": "int",
+          "sub_scores": "NoneType",
+          "mark_info": {},
+          "update_time": "str",
+          "name": "str",
+          "mark_status": "int"
+        }
+      ]
+    }
+  },
+  "best_paths": {
+    "count": 1,
+    "sample": [
+      "str"
+    ]
+  },
+  "is_optional": "int",
+  "ques_name": "str",
+  "solution_urls": {
+    "3.14.1": {
+      "count": 1,
+      "sample": [
+        {
+          "format": "str",
+          "url": "str"
+        }
+      ]
+    }
+  }
+}

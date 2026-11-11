@@ -1,0 +1,2480 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""xiaoxian-media —— 「小闲」导出包内的按需取图 CLI。
+
+随导出包分发，只依赖 Python 3.9+ 标准库（零第三方依赖）。
+
+它只做三件事：
+  1. 用家长自己的学校账号登录（人工输入密码 + 图形验证码）；
+  2. 按 ``media/refs.jsonl`` 里的稳定业务引用，现取学校签名 URL 并下载图片；
+  3. 输出人类可读或 ``--json`` 机器可读的结果。
+
+安全约定（在实现层面强制）：
+  * 学校返回的 OSS 预签名 URL 只存在于内存：绝不写入磁盘、日志、stdout/stderr
+    或 ``--json`` 输出；
+  * access/refresh token 只保存在 ``~/.xiaoxian/session.json``（0600），
+    绝不写入导出包，也绝不在输出中打印完整 token；
+  * 图片只下载到用户指定的导出包目录，CLI 不上传任何地方；
+  * 图片请求只允许 https + 受信域名（``*.aliyuncs.com`` 或学校 API 域名）；
+    仅当用户显式把 ``--base-url`` 指到本机 http（自建代理/测试）时，
+    才允许该主机的 http 图片地址。
+
+退出码：0 成功；2 参数/用法错误；3 需要登录或登录失效；
+4 接口不可用（网络/上游能力）；5 部分失败（有 failed 列表）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+# ---------------------------------------------------------------------------
+# 常量
+# ---------------------------------------------------------------------------
+
+VERSION = "1.0.1"
+USER_AGENT = f"xiaoxian-media/{VERSION} (+personal use; python-stdlib)"
+
+DEFAULT_BASE_URL = "https://api2.xiaoxianai.cn"
+
+MEDIA_DIRNAME = "media"
+REFS_FILENAME = "refs.jsonl"
+FETCHED_FILENAME = "fetched.jsonl"
+FAILED_FILENAME = "failed.jsonl"
+
+#: 单张图片的硬上限（与 App 端一致：小于 25MB）。
+MAX_IMAGE_BYTES = 25_000_000
+#: 单次 fetch 的图片张数上限与整卷页数上限。
+MAX_IMAGES_PER_FETCH = 200
+MAX_PAGES_PER_FETCH = 50
+#: 请求间隔（秒，>=300ms）与并发数。
+REQUEST_INTERVAL = 0.3
+MAX_CONCURRENCY = 2
+#: 失败重试次数（初次之外最多 2 次）。
+MAX_RETRIES = 2
+#: 单个 JSON 请求超时、单张图片下载超时。
+JSON_TIMEOUT = 20.0
+IMAGE_TIMEOUT = 60.0
+
+VALID_KINDS = ("paper_page", "question_stem", "question_answer", "question_solution")
+QUESTION_SUFFIX = {
+    "question_stem": "stem",
+    "question_answer": "answer",
+    "question_solution": "solution",
+}
+KIND_SOURCE_API = {
+    "paper_page": "/parentmobile/checkfull",
+    "question_stem": "/parentmobile/wrongdetails",
+    "question_answer": "/parentmobile/wrongdetails",
+    "question_solution": "/parentmobile/wrongdetails",
+}
+QUESTION_RESOURCE_KEYS = {
+    "question_stem": ("question_paths", "questionPaths", "stem_paths"),
+    "question_answer": ("answer_paths", "answerPaths", "answer_paths"),
+    "question_solution": ("solution_urls", "solutions", "solutionUrls"),
+}
+
+#: 上游错误码 -> (异常类型, 错误 code, 兜底文案)
+AUTH_ERROR_CODES = (100403, 100404)
+ERROR_MAP: Dict[int, Tuple[str, str, str]] = {
+    100203: ("auth", "CAPTCHA_REJECTED", "验证码不正确或已过期。"),
+    100403: ("auth", "AUTH_EXPIRED", "登录态已失效。"),
+    100404: ("auth", "AUTH_EXPIRED", "登录态已失效。"),
+    # 400001/400003/400007 属于"请求本身不对"，重试不会变好，按参数错误处理（退出码 2）。
+    400001: ("request", "REQUEST_REJECTED", "学校接口认为请求参数不合法。"),
+    400002: ("upstream", "NOT_FOUND", "学校接口查无此对象。"),
+    400003: ("request", "REQUEST_REJECTED", "学校接口校验不通过。"),
+    400007: ("request", "REQUEST_UNKNOWN_STUDENT", "学校侧找不到该学生/试卷的成绩数据。"),
+}
+
+#: 图片域名白名单：任何 *.aliyuncs.com 子域，或与学校 API 同主机的地址。
+IMAGE_HOST_SUFFIXES = (".aliyuncs.com",)
+
+#: 引用里出现这些内容，视为「疑似把签名 URL 误写进了导出包」，拒绝处理。
+URL_LEAK_PATTERN = re.compile(
+    r"(https?://|aliyuncs\.com|OSSAccessKeyId|Signature=|Expires=)", re.IGNORECASE
+)
+
+
+# ---------------------------------------------------------------------------
+# 错误类型
+# ---------------------------------------------------------------------------
+
+
+class CliError(Exception):
+    """所有可预期错误的基类。"""
+
+    exit_code = 1
+    code = "ERROR"
+    hint = ""
+
+    def __init__(self, message: str, *, code: Optional[str] = None, hint: Optional[str] = None):
+        super().__init__(message)
+        self.message = str(message)
+        if code is not None:
+            self.code = code
+        if hint is not None:
+            self.hint = hint
+
+
+class UsageError(CliError):
+    exit_code = 2
+    code = "USAGE"
+
+
+class AuthRequired(CliError):
+    exit_code = 3
+    code = "AUTH_REQUIRED"
+    hint = "先运行 `xiaoxian-media login --username <学校账号>`，或用 --token / --token-file / XX_TOKEN 提供 access_token。"
+
+
+class RequestMismatch(CliError):
+    """请求参数/引用与当前账号不匹配：重试无用，必须改参数或重新导出。"""
+
+    exit_code = 2
+    code = "REQUEST_UNKNOWN_STUDENT"
+    hint = ("检查引用的 childId / answerUID 是否属于当前登录账号的孩子；"
+            "旧导出包可能引用了学校已删除的试卷，请重新导出。")
+
+
+class UpstreamError(CliError):
+    exit_code = 4
+    code = "UPSTREAM_UNAVAILABLE"
+
+
+class EndpointNotFound(UpstreamError):
+    code = "ENDPOINT_NOT_FOUND"
+
+
+# ---------------------------------------------------------------------------
+# 小工具
+# ---------------------------------------------------------------------------
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def mask_token(token: Optional[str]) -> str:
+    if not token:
+        return "(none)"
+    return f"{token[:8]}…({len(token)} 字符)"
+
+
+def sanitize_error_text(text: Any) -> str:
+    """把可能混进异常字符串的 URL 抹掉（安全兜底，正常路径不该有 URL）。"""
+    raw = str(text or "")
+    raw = re.sub(r"https?://\S+", "<url>", raw)
+    raw = re.sub(r"[?&](Signature|OSSAccessKeyId|Expires)=[^&\s]*", "", raw,
+                 flags=re.IGNORECASE)
+    if len(raw) > 200:
+        raw = raw[:200] + "…"
+    return raw
+
+
+def state_dir() -> Path:
+    """本地状态目录：默认 ~/.xiaoxian（0700）。XX_STATE_DIR 可覆盖（运维/测试用）。"""
+    raw = os.environ.get("XX_STATE_DIR", "").strip()
+    root = Path(raw).expanduser() if raw else (Path.home() / ".xiaoxian")
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+    return root
+
+
+def session_path() -> Path:
+    return state_dir() / "session.json"
+
+
+def write_text_atomic(path: Path, text: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp",
+                                     dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, str(path))
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def write_bytes_atomic(path: Path, data: bytes, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".xiaoxian-", suffix=".part",
+                                     dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, str(path))
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def append_jsonl(path: Path, records: Sequence[Dict[str, Any]]) -> None:
+    if not records:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")))
+            handle.write("\n")
+        handle.flush()
+        try:
+            os.fsync(handle.fileno())
+        except OSError:
+            pass
+
+
+def emit_json(payload: Any) -> None:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def display_path(path: Path, base: Optional[Path] = None) -> str:
+    target = Path(path)
+    try:
+        if base is not None:
+            return target.resolve().relative_to(base.resolve()).as_posix()
+    except (ValueError, OSError):
+        pass
+    try:
+        return target.resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except (ValueError, OSError):
+        return str(target)
+
+
+def bundle_relative(bundle: Path, path: Path) -> str:
+    try:
+        return path.resolve().relative_to(bundle.resolve()).as_posix()
+    except (ValueError, OSError):
+        return str(path)
+
+
+def prompt_text(prompt: str) -> str:
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    try:
+        return input()
+    except EOFError as exc:
+        raise UsageError("没有读到输入（当前不是交互式终端）。请在终端窗口里运行 login。") from exc
+
+
+def log_debug(args: argparse.Namespace, message: str) -> None:
+    if getattr(args, "verbose", False):
+        sys.stderr.write(f"[debug] {message}\n")
+        sys.stderr.flush()
+
+
+def parse_json_body(body: bytes) -> Any:
+    if not body:
+        return None
+    try:
+        return json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise UpstreamError("学校接口返回了无法解析的响应。", code="INVALID_RESPONSE") from exc
+
+
+def envelope_error(payload: Any) -> Optional[Tuple[int, str]]:
+    if not isinstance(payload, dict):
+        return None
+    code = payload.get("errcode")
+    if code is None:
+        code = payload.get("code")
+    if code is None:
+        return None
+    try:
+        code = int(code)
+    except (TypeError, ValueError):
+        return None
+    if code == 0:
+        return None
+    message = payload.get("errmsg") or payload.get("message") or ""
+    return code, str(message)
+
+
+def unwrap(payload: Any) -> Any:
+    error = envelope_error(payload)
+    if error:
+        raise_for_error(*error)
+    if isinstance(payload, dict) and ("errcode" in payload or "code" in payload):
+        if "data" in payload:
+            return payload["data"]
+    return payload
+
+
+def raise_for_error(code: int, message: str) -> None:
+    kind, mapped_code, fallback = ERROR_MAP.get(code, ("upstream", "UPSTREAM_REJECTED", "学校接口返回错误。"))
+    text = message or fallback
+    if kind == "auth":
+        raise AuthRequired(text, code=mapped_code)
+    if kind == "request":
+        raise RequestMismatch(text, code=mapped_code)
+    raise UpstreamError(text, code=mapped_code)
+
+
+def sniff_image(data: bytes) -> Optional[str]:
+    """只认 JPEG / PNG。返回 MIME，否则 None。"""
+    if len(data) < 8:
+        return None
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    return None
+
+
+def extension_for_mime(mime: Optional[str]) -> str:
+    if mime == "image/png":
+        return ".png"
+    if mime == "image/jpeg":
+        return ".jpg"
+    return ".jpg"
+
+
+def extension_for_expected(expected: str) -> str:
+    text = (expected or "").lower()
+    if "png" in text:
+        return ".png"
+    return ".jpg"
+
+
+def check_safe_name(value: str, what: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError(f"{what} 为空")
+    if len(text) > 128:
+        raise ValueError(f"{what} 过长（>128 字符）")
+    if text in (".", ".."):
+        raise ValueError(f"{what} 非法")
+    if any(ch in text for ch in ("/", "\\", "\x00")) or any(ord(ch) < 32 for ch in text):
+        raise ValueError(f"{what} 含路径分隔符或控制字符")
+    return text
+
+
+def safe_filename_component(value: str) -> str:
+    """题号等展示字段 → 安全文件名（不改变可读性，只替换文件系统非法字符）。"""
+    text = str(value or "").strip()
+    text = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", text)
+    text = text.strip(" .")
+    return text or "_"
+
+
+def contains_url_leak(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(URL_LEAK_PATTERN.search(value))
+    if isinstance(value, dict):
+        return any(contains_url_leak(key) or contains_url_leak(item) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(contains_url_leak(item) for item in value)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 会话
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Session:
+    access_token: str
+    refresh_token: str = ""
+    auth_id: str = ""
+    obtained_at: float = 0.0
+    base_url: str = ""
+
+    def to_json(self) -> Dict[str, Any]:
+        return {
+            "access_token": self.access_token,
+            "refresh_token": self.refresh_token,
+            "auth_id": self.auth_id,
+            "obtained_at": self.obtained_at,
+            "base_url": self.base_url,
+        }
+
+    @classmethod
+    def from_json(cls, payload: Dict[str, Any]) -> "Session":
+        token = str(payload.get("access_token") or "").strip()
+        if not token:
+            raise UsageError("本地会话文件里没有 access_token。")
+        try:
+            obtained_at = float(payload.get("obtained_at") or 0)
+        except (TypeError, ValueError):
+            obtained_at = 0.0
+        return cls(
+            access_token=token,
+            refresh_token=str(payload.get("refresh_token") or ""),
+            auth_id=str(payload.get("auth_id") or ""),
+            obtained_at=obtained_at,
+            base_url=str(payload.get("base_url") or ""),
+        )
+
+    def refreshed(self, access_token: str, refresh_token: str, auth_id: str) -> "Session":
+        return Session(
+            access_token=access_token,
+            refresh_token=refresh_token or self.refresh_token,
+            auth_id=auth_id or self.auth_id,
+            obtained_at=time.time(),
+            base_url=self.base_url,
+        )
+
+
+def load_session() -> Optional[Session]:
+    path = session_path()
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text("utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise UsageError(f"本地会话文件损坏：{path}（{sanitize_error_text(exc)}）") from exc
+    if isinstance(payload, str):  # 兼容「文件里只有一行 token」的历史写法
+        payload = {"access_token": payload}
+    if not isinstance(payload, dict):
+        raise UsageError(f"本地会话文件格式异常：{path}")
+    return Session.from_json(payload)
+
+
+def save_session(session: Session) -> Path:
+    path = session_path()
+    write_text_atomic(path, json.dumps(session.to_json(), ensure_ascii=False, indent=2) + "\n", 0o600)
+    return path
+
+
+def clear_session() -> bool:
+    path = session_path()
+    removed = False
+    if path.exists():
+        try:
+            path.unlink()
+            removed = True
+        except OSError as exc:
+            raise UsageError(f"无法删除会话文件：{sanitize_error_text(exc)}") from exc
+    for leftover in state_dir().glob("captcha*.png"):
+        try:
+            leftover.unlink()
+        except OSError:
+            pass
+    return removed
+
+
+def read_token_file(raw_path: str) -> str:
+    path = Path(raw_path).expanduser()
+    if not path.exists():
+        raise UsageError(f"--token-file 指向的文件不存在：{path}")
+    try:
+        raw = path.read_text("utf-8").strip()
+    except OSError as exc:
+        raise UsageError(f"无法读取 --token-file：{sanitize_error_text(exc)}") from exc
+    if raw.startswith("{"):
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise UsageError(f"--token-file 不是合法 JSON：{sanitize_error_text(exc)}") from exc
+        token = payload.get("access_token") if isinstance(payload, dict) else None
+        if not token:
+            raise UsageError("--token-file 的 JSON 里没有 access_token。")
+        return str(token).strip()
+    if not raw:
+        raise UsageError("--token-file 是空文件。")
+    return raw
+
+
+@dataclass
+class Credentials:
+    token: str
+    session: Optional[Session]
+    explicit: bool
+
+
+def resolve_credentials(args: argparse.Namespace, *, required: bool = True) -> Optional[Credentials]:
+    token = getattr(args, "token", None) or os.environ.get("XX_TOKEN", "").strip()
+    if token:
+        return Credentials(token=token.strip(), session=None, explicit=True)
+    token_file = getattr(args, "token_file", None) or os.environ.get("XX_TOKEN_FILE", "").strip()
+    if token_file:
+        return Credentials(token=read_token_file(token_file), session=None, explicit=True)
+    try:
+        session = load_session()
+    except UsageError as exc:
+        if required:
+            raise AuthRequired(
+                f"{exc.message} 请重新运行 login，或运行 logout 后重试。",
+                code="SESSION_CORRUPT",
+            ) from exc
+        return None
+    if session and session.access_token:
+        return Credentials(token=session.access_token, session=session, explicit=False)
+    if required:
+        raise AuthRequired("本机还没有可用的登录会话。")
+    return None
+
+
+def resolve_base_url(args: argparse.Namespace, session: Optional[Session] = None) -> str:
+    value = (getattr(args, "base_url", None) or os.environ.get("XX_BASE_URL", "")).strip()
+    if value:
+        return value.rstrip("/")
+    if session and session.base_url:
+        return session.base_url.rstrip("/")
+    return DEFAULT_BASE_URL
+
+
+# ---------------------------------------------------------------------------
+# 限速与 HTTP
+# ---------------------------------------------------------------------------
+
+
+class RateLimiter:
+    """全局固定间隔限速：所有线程共享，保证任意两次请求至少间隔 interval 秒。"""
+
+    def __init__(self, interval: float = REQUEST_INTERVAL):
+        self.interval = max(0.0, interval)
+        self._lock = threading.Lock()
+        self._next_at = 0.0
+
+    def wait(self) -> None:
+        if self.interval <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            delay = max(0.0, self._next_at - now)
+            self._next_at = max(now, self._next_at) + self.interval
+        if delay > 0:
+            time.sleep(delay)
+
+
+@dataclass
+class HttpResponse:
+    status: int
+    body: bytes
+    headers: Dict[str, str] = field(default_factory=dict)
+
+
+class HttpTransport:
+    """urllib 传输层。错误信息里绝不出现完整 URL。"""
+
+    def send(self, method: str, url: str, *, headers: Dict[str, str],
+             body: Optional[bytes], timeout: float) -> HttpResponse:
+        request = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return HttpResponse(
+                    status=int(getattr(response, "status", 200)),
+                    body=response.read(),
+                    headers={key: value for key, value in response.headers.items()},
+                )
+        except urllib.error.HTTPError as exc:
+            try:
+                data = exc.read()
+            except Exception:  # noqa: BLE001 - 读不到响应体也不能让错误处理崩
+                data = b""
+            error_headers = {key: value for key, value in exc.headers.items()} if exc.headers else {}
+            return HttpResponse(status=int(exc.code), body=data, headers=error_headers)
+        except urllib.error.URLError as exc:
+            reason = exc.reason
+            raise UpstreamError(
+                f"网络请求失败：{sanitize_error_text(reason)}",
+                code="NETWORK_ERROR",
+            ) from exc
+        except (TimeoutError, OSError) as exc:
+            raise UpstreamError(
+                f"网络请求失败：{sanitize_error_text(exc)}",
+                code="NETWORK_ERROR",
+            ) from exc
+
+
+class SchoolClient:
+    """学校上游接口客户端：鉴权、续期、限速、重试、签名图片下载。"""
+
+    def __init__(self, base_url: str, *, session: Optional[Session] = None,
+                 token: Optional[str] = None, interval: float = REQUEST_INTERVAL,
+                 timeout: float = JSON_TIMEOUT, image_timeout: float = IMAGE_TIMEOUT,
+                 retries: int = MAX_RETRIES):
+        self.base_url = base_url.rstrip("/")
+        self.session = session
+        self.explicit_token = (token or "").strip() or None
+        self.timeout = timeout
+        self.image_timeout = image_timeout
+        self.retries = max(0, retries)
+        self.limiter = RateLimiter(interval)
+        self.transport = HttpTransport()
+        self._refresh_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
+        self.requests_made = 0
+
+    # -- token / URL ----------------------------------------------------
+    def _access_token(self) -> Optional[str]:
+        if self.explicit_token:
+            return self.explicit_token
+        if self.session:
+            return self.session.access_token
+        return None
+
+    def _wait(self) -> None:
+        self.limiter.wait()
+        with self._stats_lock:
+            self.requests_made += 1
+
+    def build_url(self, path: str, query: Optional[Dict[str, Any]] = None) -> str:
+        if not path.startswith("/"):
+            path = "/" + path
+        url = self.base_url + path
+        params: List[Tuple[str, str]] = []
+        for key, value in (query or {}).items():
+            if value is None:
+                continue
+            params.append((str(key), str(value)))
+        # 与网页端/App 同款防缓存参数。
+        params.append(("r", f"{random.random():.10f}".split(".")[1]))
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        return url
+
+    # -- JSON 请求 ------------------------------------------------------
+    def request_json(self, method: str, path: str, *, query: Optional[Dict[str, Any]] = None,
+                     body: Optional[Dict[str, Any]] = None, auth: bool = True,
+                     refresh: bool = True, token_override: Optional[str] = None) -> Any:
+        refresh_left = 1 if (auth and refresh and self.session) else 0
+        attempt = 0
+        while True:
+            token = token_override if token_override is not None else (self._access_token() if auth else None)
+            if auth and not token:
+                raise AuthRequired("没有可用的 access_token。")
+            headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
+            payload = None
+            if body is not None:
+                payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            url = self.build_url(path, query)
+            self._wait()
+            response = self.transport.send(method, url, headers=headers, body=payload,
+                                           timeout=self.timeout)
+
+            if response.status in (401, 403):
+                if refresh_left and self._refresh(stale_token=token):
+                    refresh_left -= 1
+                    attempt = 0
+                    continue
+                raise AuthRequired("登录态已失效，请重新登录。", code="AUTH_EXPIRED")
+
+            if response.status == 429 or response.status >= 500:
+                if attempt < self.retries:
+                    time.sleep(min(8.0, 0.8 * (2 ** attempt)))
+                    attempt += 1
+                    continue
+                raise UpstreamError(
+                    f"学校接口暂时不可用（HTTP {response.status}）。",
+                    code="UPSTREAM_UNAVAILABLE",
+                )
+
+            parsed = parse_json_body(response.body)
+            if response.status >= 400:
+                error = envelope_error(parsed)
+                if error:
+                    code, message = error
+                    if code in AUTH_ERROR_CODES:
+                        if refresh_left and self._refresh(stale_token=token):
+                            refresh_left -= 1
+                            attempt = 0
+                            continue
+                        raise AuthRequired("登录态已失效，请重新登录。", code="AUTH_EXPIRED")
+                    raise_for_error(code, message)
+                if response.status == 404:
+                    raise EndpointNotFound("学校接口不存在（HTTP 404）。")
+                raise UpstreamError(
+                    f"学校接口返回 HTTP {response.status}。",
+                    code="UPSTREAM_REJECTED",
+                )
+            error = envelope_error(parsed)
+            if error:
+                code, message = error
+                if code in AUTH_ERROR_CODES:
+                    if refresh_left and self._refresh(stale_token=token):
+                        refresh_left -= 1
+                        attempt = 0
+                        continue
+                    raise AuthRequired("登录态已失效，请重新登录。", code="AUTH_EXPIRED")
+                raise_for_error(code, message)
+            return unwrap(parsed)
+
+    # -- 原始字节请求（验证码图片） --------------------------------------
+    def request_bytes(self, method: str, path: str, *, query: Optional[Dict[str, Any]] = None,
+                      auth: bool = False, timeout: Optional[float] = None) -> HttpResponse:
+        headers = {"Accept": "image/png,image/*,*/*", "User-Agent": USER_AGENT}
+        if auth:
+            token = self._access_token()
+            if not token:
+                raise AuthRequired("没有可用的 access_token。")
+            headers["Authorization"] = f"Bearer {token}"
+        url = self.build_url(path, query)
+        self._wait()
+        return self.transport.send(method, url, headers=headers, body=None,
+                                   timeout=timeout or self.timeout)
+
+    # -- 续期 -----------------------------------------------------------
+    def _refresh(self, stale_token: Optional[str] = None) -> bool:
+        session = self.session
+        if not session or not session.access_token or not session.auth_id:
+            return False
+        with self._refresh_lock:
+            # 其他线程可能已经续期成功；避免用旧 token 再刷一次。
+            current = self.session or session
+            if stale_token and current.access_token and current.access_token != stale_token:
+                return True
+            path = f"/authorizations/parent/auth/{session.auth_id}"
+            attempts: List[str] = [session.access_token]
+            if session.refresh_token and session.refresh_token != session.access_token:
+                attempts.append(session.refresh_token)
+            for candidate in attempts:
+                try:
+                    data = self.request_json(
+                        "PUT", path, auth=True, refresh=False, token_override=candidate
+                    )
+                except CliError:
+                    continue
+                tokens = tokens_from_payload(data)
+                if not tokens:
+                    continue
+                access, refresh_token, auth_id = tokens
+                self.session = session.refreshed(access, refresh_token, auth_id)
+                if not self.explicit_token:
+                    try:
+                        save_session(self.session)
+                    except OSError:
+                        pass
+                return True
+            return False
+
+    # -- 取图接口 -------------------------------------------------------
+    def fetch_paper_pages(self, answer_uid: str) -> List[Tuple[int, str]]:
+        data = self.request_json(
+            "GET", "/parentmobile/checkfull", query={"answer_uid": answer_uid}
+        )
+        if not isinstance(data, dict):
+            raise UpstreamError("整卷页列表返回格式异常。", code="INVALID_RESPONSE")
+        pages = data.get("pages")
+        if not isinstance(pages, list):
+            raise UpstreamError("整卷页列表里没有 pages 字段。", code="INVALID_RESPONSE")
+        result: List[Tuple[int, str]] = []
+        seen: Set[int] = set()
+        for item in pages:
+            if not isinstance(item, dict):
+                continue
+            try:
+                number = int(item.get("page"))
+            except (TypeError, ValueError):
+                continue
+            signed = item.get("signed_url")
+            if not isinstance(signed, str) or not signed.strip():
+                continue
+            if number in seen:
+                continue
+            seen.add(number)
+            result.append((number, signed.strip()))
+        return result
+
+    def fetch_question_detail(self, answer_uid: str, question_number: str) -> Any:
+        return self.request_json(
+            "GET",
+            "/parentmobile/wrongdetails",
+            query={"answer_uid": answer_uid, "question_number": question_number},
+        )
+
+    # -- 签名图片下载 ---------------------------------------------------
+    def fetch_signed_image(self, url: str) -> Tuple[bytes, str]:
+        ensure_allowed_image_url(url, self.base_url)
+        attempt = 0
+        while True:
+            headers = {"Accept": "image/*,*/*", "User-Agent": USER_AGENT}
+            request = urllib.request.Request(url, headers=headers, method="GET")
+            self._wait()
+            try:
+                with urllib.request.urlopen(request, timeout=self.image_timeout) as response:
+                    ensure_allowed_image_url(response.geturl(), self.base_url)
+                    content_type = response.headers.get("Content-Type") or ""
+                    length_header = response.headers.get("Content-Length")
+                    if length_header:
+                        try:
+                            if int(length_header) > MAX_IMAGE_BYTES:
+                                raise UpstreamError(
+                                    f"图片超过单张上限（{MAX_IMAGE_BYTES} 字节）。",
+                                    code="IMAGE_TOO_LARGE",
+                                )
+                        except ValueError:
+                            pass
+                    chunks: List[bytes] = []
+                    total = 0
+                    while True:
+                        chunk = response.read(64 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_IMAGE_BYTES:
+                            raise UpstreamError(
+                                f"图片超过单张上限（{MAX_IMAGE_BYTES} 字节）。",
+                                code="IMAGE_TOO_LARGE",
+                            )
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
+                    if not data:
+                        raise UpstreamError("图片下载结果为空。", code="IMAGE_DOWNLOAD_FAILED")
+                    return data, content_type
+            except urllib.error.HTTPError as exc:
+                if exc.code in (429, 500, 502, 503, 504) and attempt < self.retries:
+                    time.sleep(min(8.0, 0.8 * (2 ** attempt)))
+                    attempt += 1
+                    continue
+                if exc.code in (401, 403):
+                    raise UpstreamError(
+                        "图片链接已失效（签名过期）。重跑同一命令会重新换签名。",
+                        code="URL_EXPIRED",
+                    ) from exc
+                raise UpstreamError(
+                    f"图片下载失败（HTTP {exc.code}）。", code="IMAGE_DOWNLOAD_FAILED"
+                ) from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                if attempt < self.retries:
+                    time.sleep(min(8.0, 0.8 * (2 ** attempt)))
+                    attempt += 1
+                    continue
+                raise UpstreamError(
+                    f"图片下载网络错误：{sanitize_error_text(exc)}",
+                    code="IMAGE_DOWNLOAD_FAILED",
+                ) from exc
+
+    # -- doctor 探活 ----------------------------------------------------
+    def probe(self, timeout: float = 5.0) -> int:
+        url = self.base_url + "/"
+        headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
+        response = self.transport.send("GET", url, headers=headers, body=None, timeout=timeout)
+        return response.status
+
+
+def tokens_from_payload(data: Any) -> Optional[Tuple[str, str, str]]:
+    if not isinstance(data, dict):
+        return None
+    access = str(data.get("access_token") or "").strip()
+    if not access:
+        return None
+    refresh = str(data.get("refresh_token") or "").strip()
+    auth_id = str(data.get("id") or "").strip()
+    return access, refresh, auth_id
+
+
+def ensure_allowed_image_url(url: str, base_url: str) -> None:
+    parts = urllib.parse.urlsplit(url)
+    host = (parts.hostname or "").lower()
+    base_parts = urllib.parse.urlsplit(base_url)
+    base_host = (base_parts.hostname or "").lower()
+    if parts.scheme != "https":
+        # 唯一的例外：用户显式把 --base-url 指到本机 http（自建代理/测试）。
+        if not (base_parts.scheme == "http" and parts.scheme == "http" and host == base_host):
+            raise UpstreamError("图片地址不是 https，已拒绝下载。", code="UNTRUSTED_IMAGE_URL")
+    allowed = (
+        (host and host.endswith(IMAGE_HOST_SUFFIXES))
+        or (base_host and host == base_host)
+        or host == "i3rx-registry.oss-cn-shanghai.aliyuncs.com"
+    )
+    if not allowed:
+        raise UpstreamError("图片地址不在受信域名内，已拒绝下载。", code="UNTRUSTED_IMAGE_URL")
+
+
+def client_for(args: argparse.Namespace, credentials: Credentials,
+               *, timeout: float = JSON_TIMEOUT) -> SchoolClient:
+    """只有显式 --token / XX_TOKEN 才作为固定 token；会话模式必须可续期、可回写。"""
+    explicit = credentials.token if credentials.explicit else None
+    return SchoolClient(
+        resolve_base_url(args, credentials.session),
+        session=credentials.session,
+        token=explicit,
+        timeout=timeout,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 引用（refs.jsonl）
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Ref:
+    ref_id: str
+    kind: str
+    paper_key: str
+    child_id: str
+    answer_uid: str
+    page: Optional[int]
+    question_number: Optional[str]
+    expected: str
+    source_api: str
+    source_params: Dict[str, str]
+    raw: Dict[str, Any]
+    errors: List[str] = field(default_factory=list)
+    unavailable: bool = False
+
+    @property
+    def valid(self) -> bool:
+        return not self.errors
+
+
+def _text(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def parse_ref(raw: Dict[str, Any], line_number: int) -> Ref:
+    errors: List[str] = []
+
+    ref_id = _text(raw.get("refId"))
+    kind = _text(raw.get("kind"))
+    paper_key = _text(raw.get("paperKey"))
+    child_id = _text(raw.get("childId"))
+    answer_uid = _text(raw.get("answerUID"))
+    question_number = _text(raw.get("questionNumber"))
+    expected = _text(raw.get("expected")) or "image/jpeg"
+
+    source = raw.get("source") if isinstance(raw.get("source"), dict) else {}
+    source_api = _text(source.get("api"))
+    raw_params = source.get("params") if isinstance(source.get("params"), dict) else {}
+    source_params = {str(key): str(value) for key, value in raw_params.items()}
+    if not answer_uid:
+        answer_uid = _text(source_params.get("answer_uid"))
+    if not question_number:
+        question_number = _text(source_params.get("question_number"))
+
+    page: Optional[int] = None
+    raw_page = raw.get("page")
+    if raw_page not in (None, ""):
+        try:
+            page = int(raw_page)
+        except (TypeError, ValueError):
+            errors.append("page 不是整数")
+
+    if not ref_id:
+        errors.append("缺少 refId")
+    if kind not in VALID_KINDS:
+        errors.append(f"kind 非法（应为 {'/'.join(VALID_KINDS)}）")
+    if not paper_key and child_id and answer_uid:
+        paper_key = f"{child_id}:{answer_uid}"
+    if not child_id and ":" in paper_key:
+        child_id = paper_key.split(":", 1)[0]
+    if not answer_uid and ":" in paper_key:
+        answer_uid = paper_key.split(":", 1)[1]
+    if not child_id:
+        errors.append("缺少 childId（或无法从 paperKey 推出）")
+    if not answer_uid:
+        errors.append("缺少 answerUID（或无法从 paperKey 推出）")
+    if kind == "paper_page":
+        if page is None:
+            errors.append("paper_page 缺少 page")
+        elif page < 1 or page > 9999:
+            errors.append("page 超出 1..9999")
+    elif kind in QUESTION_SUFFIX:
+        if not question_number:
+            errors.append("题目类引用缺少 questionNumber")
+    if source_api and kind in KIND_SOURCE_API and source_api != KIND_SOURCE_API[kind]:
+        errors.append(f"source.api 与 kind 不匹配（{source_api}）")
+
+    for field_name, value in (("childId", child_id), ("answerUID", answer_uid)):
+        if value:
+            try:
+                check_safe_name(value, field_name)
+            except ValueError as exc:
+                errors.append(str(exc))
+    if question_number:
+        try:
+            check_safe_name(question_number, "questionNumber")
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    unavailable = raw.get("unavailable") is True
+    if "unavailable" in raw and not isinstance(raw.get("unavailable"), bool):
+        errors.append("unavailable 字段必须是布尔值")
+
+    if contains_url_leak(raw):
+        errors.append("引用里疑似包含签名 URL/下载地址；出于安全拒绝处理（导出包不应含 URL）")
+
+    return Ref(
+        ref_id=ref_id,
+        kind=kind,
+        paper_key=paper_key,
+        child_id=child_id,
+        answer_uid=answer_uid,
+        page=page,
+        question_number=question_number or None,
+        expected=expected,
+        source_api=source_api,
+        source_params=source_params,
+        raw=raw,
+        errors=errors,
+        unavailable=unavailable,
+    )
+
+
+def load_refs(bundle: Path, *, strict: bool) -> Tuple[List[Ref], List[str]]:
+    refs_path = bundle / MEDIA_DIRNAME / REFS_FILENAME
+    if not refs_path.exists():
+        raise UsageError(f"不是有效的导出包：缺少 media/{REFS_FILENAME}（{bundle}）")
+    entries: List[Ref] = []
+    problems: List[str] = []
+    seen: Set[str] = set()
+    line_count = 0
+    try:
+        handle = open(refs_path, "r", encoding="utf-8")
+    except OSError as exc:
+        raise UsageError(f"无法读取 {refs_path}：{sanitize_error_text(exc)}") from exc
+    with handle:
+        for line_number, line in enumerate(handle, 1):
+            text = line.strip()
+            if not text:
+                continue
+            line_count += 1
+            try:
+                raw = json.loads(text)
+            except json.JSONDecodeError:
+                problems.append(f"refs.jsonl 第 {line_number} 行不是合法 JSON")
+                continue
+            if not isinstance(raw, dict):
+                problems.append(f"refs.jsonl 第 {line_number} 行不是 JSON 对象")
+                continue
+            ref = parse_ref(raw, line_number)
+            if ref.ref_id:
+                if ref.ref_id in seen:
+                    ref.errors.append(f"refId 重复：{ref.ref_id}")
+                seen.add(ref.ref_id)
+            if ref.errors:
+                problems.append(f"refs.jsonl 第 {line_number} 行引用无效：{'；'.join(ref.errors)}")
+            entries.append(ref)
+    if strict and problems:
+        preview = "\n  - ".join(problems[:5])
+        more = f"\n  …另有 {len(problems) - 5} 条" if len(problems) > 5 else ""
+        raise UsageError(
+            f"media/{REFS_FILENAME} 有 {len(problems)} 处问题，先运行 doctor 检查：\n  - {preview}{more}"
+        )
+    return entries, problems
+
+
+@dataclass
+class FetchedIndex:
+    by_ref: Dict[str, List[Dict[str, Any]]]
+    records: List[Dict[str, Any]]
+    problems: List[str]
+
+
+def load_fetched(bundle: Path) -> FetchedIndex:
+    path = bundle / MEDIA_DIRNAME / FETCHED_FILENAME
+    records: List[Dict[str, Any]] = []
+    problems: List[str] = []
+    if path.exists():
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                for line_number, line in enumerate(handle, 1):
+                    text = line.strip()
+                    if not text:
+                        continue
+                    try:
+                        payload = json.loads(text)
+                    except json.JSONDecodeError:
+                        problems.append(f"fetched.jsonl 第 {line_number} 行不是合法 JSON")
+                        continue
+                    if not isinstance(payload, dict):
+                        problems.append(f"fetched.jsonl 第 {line_number} 行不是 JSON 对象")
+                        continue
+                    if not payload.get("refId") or not payload.get("path") or not payload.get("sha256"):
+                        problems.append(f"fetched.jsonl 第 {line_number} 行缺少 refId/path/sha256")
+                        continue
+                    records.append(payload)
+        except OSError as exc:
+            problems.append(f"无法读取 fetched.jsonl：{sanitize_error_text(exc)}")
+    by_ref: Dict[str, List[Dict[str, Any]]] = {}
+    for record in records:
+        by_ref.setdefault(str(record.get("refId")), []).append(record)
+    return FetchedIndex(by_ref=by_ref, records=records, problems=problems)
+
+
+def resolve_record_path(bundle: Path, raw_path: str) -> Path:
+    path = Path(raw_path)
+    if path.is_absolute():
+        return path
+    return bundle / path
+
+
+def fetched_status(ref: Ref, bundle: Path, fetched: FetchedIndex,
+                   hash_cache: Optional[Dict[str, Optional[str]]] = None
+                   ) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """返回 (fetched/missing/stale, 命中的记录)。"""
+    records = fetched.by_ref.get(ref.ref_id, [])
+    if hash_cache is None:
+        hash_cache = {}
+    for record in records:
+        try:
+            target = resolve_record_path(bundle, str(record.get("path")))
+        except (OSError, ValueError):
+            continue
+        if not target.is_file():
+            continue
+        key = str(target)
+        if key not in hash_cache:
+            try:
+                hash_cache[key] = sha256_file(target)
+            except OSError:
+                hash_cache[key] = None
+        actual = hash_cache[key]
+        if actual and actual == str(record.get("sha256")):
+            return "fetched", record
+    if records:
+        return "stale", records[-1]
+    return "missing", None
+
+
+# ---------------------------------------------------------------------------
+# 目标路径与计划
+# ---------------------------------------------------------------------------
+
+
+def ref_target(ref: Ref, out_root: Path) -> Path:
+    child = check_safe_name(ref.child_id, "childId")
+    uid = check_safe_name(ref.answer_uid, "answerUID")
+    base = out_root / "images" / child / uid
+    if ref.kind == "paper_page":
+        page = ref.page or 1
+        return base / f"page-{page:02d}{extension_for_expected(ref.expected)}"
+    suffix = QUESTION_SUFFIX[ref.kind]
+    number = safe_filename_component(ref.question_number or "unknown")
+    return base / "q" / f"{number}-{suffix}{extension_for_expected(ref.expected)}"
+
+
+@dataclass
+class PlanEntry:
+    ref: Ref
+    target: Path
+    skip: bool = False
+    skip_reason: str = ""
+
+
+@dataclass
+class EntryResult:
+    entry: PlanEntry
+    record: Optional[Dict[str, Any]] = None
+    target: Optional[Path] = None
+    error_code: str = ""
+    error_message: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.record is not None
+
+
+class ImageBudget:
+    def __init__(self, limit: int = MAX_IMAGES_PER_FETCH):
+        self.limit = limit
+        self._used = 0
+        self._lock = threading.Lock()
+
+    def take(self) -> None:
+        with self._lock:
+            if self._used >= self.limit:
+                raise UpstreamError(
+                    f"单次 fetch 最多取 {self.limit} 张图片，请分批执行。",
+                    code="LIMIT_EXCEEDED",
+                )
+            self._used += 1
+
+
+# ---------------------------------------------------------------------------
+# 取图执行
+# ---------------------------------------------------------------------------
+
+
+def read_question_node(data: Any, question_number: str) -> Optional[Dict[str, Any]]:
+    """wrongdetails 的返回在信封拆包后可能是题目对象，也可能是 {questions:[...]}。"""
+    if isinstance(data, dict):
+        questions = data.get("questions")
+        if isinstance(questions, list):
+            for item in questions:
+                if not isinstance(item, dict):
+                    continue
+                number = str(item.get("question_number") or item.get("number") or "")
+                if number == question_number:
+                    return item
+            if len(questions) == 1 and isinstance(questions[0], dict):
+                return questions[0]
+            return None
+        return data
+    if isinstance(data, list):
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            number = str(item.get("question_number") or item.get("number") or "")
+            if number == question_number:
+                return item
+        for item in data:
+            if isinstance(item, dict):
+                return item
+        return None
+    return None
+
+
+def collect_resource_urls(value: Any) -> List[Tuple[str, str]]:
+    """把各种形态的资源字段归一化成 [(url, format)]。"""
+    found: List[Tuple[str, str]] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, str):
+            text = node.strip()
+            if text:
+                found.append((text, ""))
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
+            url = node.get("url") or node.get("src") or node.get("path")
+            if isinstance(url, str) and url.strip():
+                fmt = node.get("format") or node.get("ext") or ""
+                found.append((url.strip(), str(fmt)))
+            else:
+                for item in node.values():
+                    walk(item)
+
+    walk(value)
+    return found
+
+
+def question_image_urls(detail: Any, question_number: str, kind: str) -> List[str]:
+    node = read_question_node(detail, question_number)
+    if not isinstance(node, dict):
+        return []
+    values: List[Tuple[str, str]] = []
+    for key in QUESTION_RESOURCE_KEYS.get(kind, ()):
+        if key in node:
+            values.extend(collect_resource_urls(node.get(key)))
+    if kind == "question_solution":
+        filtered = []
+        for url, fmt in values:
+            text = (fmt or "").lower()
+            if text and not any(token in text for token in ("png", "jpg", "jpeg")):
+                continue
+            filtered.append((url, fmt))
+        values = filtered
+    urls: List[str] = []
+    seen: Set[str] = set()
+    for url, _fmt in values:
+        if not url.lower().startswith(("https://", "http://")):
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        urls.append(url)
+    if len(urls) > 30:
+        raise UpstreamError(
+            f"题目 {question_number} 的图片资源超过 30 个，已按上限截断。",
+            code="TOO_MANY_IMAGES",
+        )
+    return urls
+
+
+def image_targets(base: Path, count: int) -> List[Path]:
+    """主文件用 base，额外文件用 name-2、name-3…（扩展名在拿到真实 MIME 后再定）。"""
+    targets: List[Path] = []
+    for index in range(count):
+        if index == 0:
+            targets.append(base)
+        else:
+            targets.append(base.with_name(f"{base.stem}-{index + 1}{base.suffix}"))
+    return targets
+
+
+def download_one(client: SchoolClient, entry: PlanEntry, url: str, budget: ImageBudget,
+                 *, index: int = 0) -> EntryResult:
+    try:
+        budget.take()
+        data, _content_type = client.fetch_signed_image(url)
+        mime = sniff_image(data)
+        if mime is None:
+            return EntryResult(
+                entry,
+                error_code="INVALID_IMAGE",
+                error_message="下载内容不是 JPEG/PNG 图片（可能返回了错误页）。",
+            )
+        planned = entry.target
+        if index == 0:
+            target = planned.with_suffix(extension_for_mime(mime))
+        else:
+            target = planned.with_name(f"{planned.stem}-{index + 1}{planned.suffix}")
+            target = target.with_suffix(extension_for_mime(mime))
+        write_bytes_atomic(target, data)
+        digest = hashlib.sha256(data).hexdigest()
+        record = {
+            "refId": entry.ref.ref_id,
+            "path": "",  # 由调用方按 bundle 相对路径补齐
+            "sha256": digest,
+            "bytes": len(data),
+            "fetchedAt": now_iso(),
+        }
+        return EntryResult(entry, record=record, target=target)
+    except CliError as exc:
+        return EntryResult(entry, error_code=exc.code, error_message=exc.message)
+    except OSError as exc:
+        return EntryResult(
+            entry,
+            error_code="FILE_WRITE_FAILED",
+            error_message=f"写入图片失败：{sanitize_error_text(exc)}",
+        )
+
+
+@dataclass
+class FetchJob:
+    key: Tuple[str, ...]
+    kind: str  # "paper" 或 "question"
+    entries: List[PlanEntry]
+
+
+def run_job(client: SchoolClient, job: FetchJob, budget: ImageBudget) -> List[EntryResult]:
+    results: List[EntryResult] = []
+    if job.kind == "paper":
+        _, child_id, answer_uid = job.key
+        pages = client.fetch_paper_pages(answer_uid)
+        page_map = {number: url for number, url in pages}
+        for entry in job.entries:
+            page_number = entry.ref.page or 0
+            url = page_map.get(page_number)
+            if not url:
+                results.append(EntryResult(
+                    entry,
+                    error_code="PAGE_NOT_FOUND",
+                    error_message=f"整卷页列表里没有第 {page_number} 页。",
+                ))
+                continue
+            results.append(download_one(client, entry, url, budget))
+        return results
+
+    _, child_id, answer_uid, question_number = job.key
+    detail = client.fetch_question_detail(answer_uid, question_number)
+    cache: Dict[str, List[str]] = {}
+    for entry in job.entries:
+        kind = entry.ref.kind
+        if kind not in cache:
+            cache[kind] = question_image_urls(detail, question_number, kind)
+        urls = cache[kind]
+        label = QUESTION_SUFFIX.get(kind, kind)
+        if not urls:
+            results.append(EntryResult(
+                entry,
+                error_code="NO_IMAGE",
+                error_message=f"学校接口没有返回这道题的 {label} 图片。",
+            ))
+            continue
+        entry_results: List[EntryResult] = []
+        for index, url in enumerate(urls):
+            result = download_one(client, entry, url, budget, index=index)
+            entry_results.append(result)
+            if not result.ok:
+                break
+        results.extend(entry_results)
+    return results
+
+
+def group_jobs(entries: List[PlanEntry]) -> List[FetchJob]:
+    paper_jobs: Dict[Tuple[str, ...], List[PlanEntry]] = {}
+    question_jobs: Dict[Tuple[str, ...], List[PlanEntry]] = {}
+    for entry in entries:
+        ref = entry.ref
+        if ref.kind == "paper_page":
+            key = ("paper", ref.child_id, ref.answer_uid)
+            paper_jobs.setdefault(key, []).append(entry)
+        else:
+            key = ("question", ref.child_id, ref.answer_uid, ref.question_number or "")
+            question_jobs.setdefault(key, []).append(entry)
+    jobs: List[FetchJob] = []
+    for key in sorted(paper_jobs):
+        jobs.append(FetchJob(key=key, kind="paper", entries=paper_jobs[key]))
+    for key in sorted(question_jobs):
+        jobs.append(FetchJob(key=key, kind="question", entries=question_jobs[key]))
+    return jobs
+
+
+# ---------------------------------------------------------------------------
+# 导出包与选择
+# ---------------------------------------------------------------------------
+
+
+def resolve_bundle(raw: Optional[str]) -> Path:
+    if not raw:
+        raise UsageError("缺少 --bundle（导出包目录）。")
+    path = Path(str(raw)).expanduser()
+    if not path.exists():
+        raise UsageError(f"导出包目录不存在：{path}")
+    if path.is_file():
+        if path.suffix.lower() == ".zip":
+            raise UsageError("请先把导出包 zip 解压，再对解压后的目录运行（--bundle <目录>）。")
+        raise UsageError(f"--bundle 需要目录而不是文件：{path}")
+    resolved = path.resolve()
+    refs_path = resolved / MEDIA_DIRNAME / REFS_FILENAME
+    if not refs_path.exists():
+        raise UsageError(f"不是有效的导出包：缺少 media/{REFS_FILENAME}（{resolved}）")
+    return resolved
+
+
+def matches_paper(ref: Ref, papers: Sequence[str]) -> bool:
+    for raw in papers:
+        value = raw.strip()
+        if not value:
+            continue
+        if ref.paper_key == value or ref.answer_uid == value:
+            return True
+    return False
+
+
+def select_refs(refs: List[Ref], args: argparse.Namespace) -> List[Ref]:
+    ref_ids: List[str] = list(getattr(args, "refs", None) or [])
+    papers: List[str] = list(getattr(args, "papers", None) or [])
+    if ref_ids:
+        lookup = {ref.ref_id: ref for ref in refs}
+        selected: List[Ref] = []
+        missing: List[str] = []
+        seen: Set[str] = set()
+        for ref_id in ref_ids:
+            ref = lookup.get(ref_id)
+            if ref is None:
+                missing.append(ref_id)
+                continue
+            if ref_id not in seen:
+                seen.add(ref_id)
+                selected.append(ref)
+        if missing:
+            raise UsageError("找不到这些引用：\n  - " + "\n  - ".join(missing))
+        if not selected:
+            raise UsageError("--ref 没有选中任何引用。")
+        return selected
+    if papers:
+        selected = [ref for ref in refs if matches_paper(ref, papers)]
+        if not selected:
+            available = sorted({ref.paper_key for ref in refs if ref.paper_key})
+            hint = f"可用的 paperKey：{', '.join(available[:10])}" if available else ""
+            raise UsageError("--paper 没有匹配到任何引用。" + (f"\n提示：{hint}" if hint else ""))
+        return selected
+    return list(refs)
+
+
+def parse_pages_spec(spec: Optional[str]) -> Optional[Set[int]]:
+    if spec is None:
+        return None
+    text = str(spec).strip().lower()
+    if text in ("", "all", "*"):
+        return None
+    pages: Set[int] = set()
+    for token in text.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if "-" in token:
+            left, _, right = token.partition("-")
+            try:
+                start = int(left)
+                end = int(right)
+            except ValueError as exc:
+                raise UsageError(f"--pages 格式不正确：{spec}（示例：all、1-3、1,3,5）") from exc
+            if start < 1 or end < start or end > 9999:
+                raise UsageError(f"--pages 范围不合法：{spec}")
+            pages.update(range(start, end + 1))
+        else:
+            try:
+                value = int(token)
+            except ValueError as exc:
+                raise UsageError(f"--pages 格式不正确：{spec}（示例：all、1-3、1,3,5）") from exc
+            if value < 1 or value > 9999:
+                raise UsageError(f"--pages 页码不合法：{spec}")
+            pages.add(value)
+    if not pages:
+        raise UsageError(f"--pages 没有解析出页码：{spec}")
+    return pages
+
+
+def load_manifest(bundle: Path) -> Optional[Dict[str, Any]]:
+    path = bundle / "manifest.json"
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text("utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise UsageError(f"manifest.json 解析失败：{sanitize_error_text(exc)}") from exc
+    return payload if isinstance(payload, dict) else None
+
+
+# ---------------------------------------------------------------------------
+# 命令：login / logout / whoami
+# ---------------------------------------------------------------------------
+
+
+def open_file(path: Path) -> bool:
+    if os.environ.get("XX_NO_OPEN", "").strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        elif os.name == "nt":  # pragma: no cover - Windows
+            os.startfile(str(path))  # type: ignore[attr-defined]
+        else:
+            subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        return True
+    except OSError:
+        return False
+
+
+def fetch_captcha(client: SchoolClient) -> Tuple[str, bytes]:
+    payload = client.request_json("PUT", "/yzm", body={"captcha_token": ""}, auth=False)
+    data = unwrap(payload)
+    token = str((data or {}).get("captcha_token", "")) if isinstance(data, dict) else ""
+    if not token:
+        raise UpstreamError("验证码接口没有返回 captcha_token。", code="CAPTCHA_UNAVAILABLE")
+    response = client.request_bytes(
+        "GET",
+        f"/yzm/{token}",
+        query={"s": str(int(time.time() * 1000))},
+        auth=False,
+    )
+    if response.status != 200 or not response.body.startswith(b"\x89PNG"):
+        raise UpstreamError("验证码图片下载失败。", code="CAPTCHA_UNAVAILABLE")
+    return token, response.body
+
+
+def perform_login(client: SchoolClient, username: str, password: str,
+                  captcha_token: str, code: str) -> Session:
+    password_hash = hashlib.md5(password.encode("utf-8")).hexdigest()
+    body = {
+        "username": username,
+        "password": password_hash,
+        "captcha_token": captcha_token,
+        "verification_code": code,
+    }
+    data: Any = None
+    last_error: Optional[CliError] = None
+    for path in ("/authorizations/parent/auth", "/login"):
+        request_body = dict(body)
+        if path == "/login":
+            # 兼容部分上游：/login 用 code 字段；多带一个字段不会影响已实测接口。
+            request_body["code"] = code
+        try:
+            data = client.request_json("POST", path, body=request_body, auth=False)
+            break
+        except EndpointNotFound as exc:
+            last_error = exc
+            continue
+    if data is None:
+        if last_error is not None:
+            raise last_error
+        raise UpstreamError("登录接口没有返回数据。", code="LOGIN_FAILED")
+    tokens = tokens_from_payload(data)
+    if not tokens:
+        raise UpstreamError("登录接口返回格式异常（没有 access_token）。", code="LOGIN_FAILED")
+    access, refresh, auth_id = tokens
+    return Session(
+        access_token=access,
+        refresh_token=refresh,
+        auth_id=auth_id,
+        obtained_at=time.time(),
+        base_url=client.base_url,
+    )
+
+
+def login_failure(exc: CliError) -> CliError:
+    """把登录接口的业务拒绝翻译成「需要登录」（退出码 3），网络错误保持 4。"""
+    if isinstance(exc, AuthRequired):
+        return exc
+    if exc.code in ("UPSTREAM_REJECTED", "NOT_FOUND", "ACCESS_DENIED", "ENDPOINT_NOT_FOUND"):
+        return AuthRequired(f"登录失败：{exc.message}", code="LOGIN_FAILED")
+    return exc
+
+
+def cmd_login(args: argparse.Namespace) -> int:
+    username = (getattr(args, "username", None) or os.environ.get("XX_USERNAME", "")).strip()
+    if not username:
+        username = prompt_text("学校账号（手机号/学号）：").strip()
+    if not username:
+        raise UsageError("账号不能为空。")
+    password = getattr(args, "password", None)
+    if password is None:
+        import getpass  # 延迟导入：只在真正交互登录时需要
+
+        password = getpass.getpass("密码（不会落盘，也不会被记录）：")
+    if not password:
+        raise UsageError("密码不能为空。")
+
+    base_url = resolve_base_url(args)
+    client = SchoolClient(base_url, session=None, token=None)
+    log_debug(args, f"login base={base_url}")
+
+    try:
+        captcha_token, image = fetch_captcha(client)
+    except CliError as exc:
+        raise login_failure(exc) from exc
+
+    captcha_path = state_dir() / "captcha.png"
+    write_bytes_atomic(captcha_path, image, 0o600)
+    print(f"验证码图片：{captcha_path}", file=sys.stderr if getattr(args, "json", False) else sys.stdout)
+    if open_file(captcha_path):
+        note = "已尝试用系统看图程序打开验证码图片。"
+    else:
+        note = "未自动打开（可设置 XX_NO_OPEN=1 关闭自动打开），请手动打开上面的图片。"
+    print(note, file=sys.stderr if getattr(args, "json", False) else sys.stdout)
+    code = prompt_text("输入验证码：").strip()
+    if not code:
+        raise UsageError("验证码不能为空。")
+
+    try:
+        session = perform_login(client, username, password, captcha_token, code)
+    except CliError as exc:
+        raise login_failure(exc) from exc
+
+    saved = save_session(session)
+    if getattr(args, "json", False):
+        emit_json({
+            "ok": True,
+            "username": username,
+            "baseUrl": base_url,
+            "savedTo": str(saved),
+            "maskedToken": mask_token(session.access_token),
+            "hasRefreshToken": bool(session.refresh_token),
+        })
+    else:
+        print(f"登录成功，会话已保存到 {saved}（权限 600）。")
+        print(f"access_token={mask_token(session.access_token)}；token 只保存在本机，不会写进导出包。")
+        print("提示：会话过期时会自动尝试续期；续期失败需要重新 login。")
+    return 0
+
+
+def cmd_logout(args: argparse.Namespace) -> int:
+    removed = clear_session()
+    if getattr(args, "json", False):
+        emit_json({"ok": True, "removed": removed, "sessionPath": str(session_path())})
+    else:
+        if removed:
+            print(f"已删除本地会话：{session_path()}")
+        else:
+            print("本机没有已保存的会话。")
+        print("导出包里的图片与清单不受影响。")
+    return 0
+
+
+def masked_mobile(value: str) -> str:
+    text = str(value or "").strip()
+    if len(text) >= 7:
+        return f"{text[:3]}****{text[-4:]}"
+    return text
+
+
+def cmd_whoami(args: argparse.Namespace) -> int:
+    credentials = resolve_credentials(args)
+    assert credentials is not None
+    client = client_for(args, credentials)
+    data = client.request_json("GET", "/students/list/parent")
+    payload = data if isinstance(data, dict) else {}
+    parent_name = str(payload.get("parent_name") or "")
+    parent_mobile = masked_mobile(str(payload.get("parent_mobile") or ""))
+    children_raw = payload.get("student_data")
+    children: List[Dict[str, str]] = []
+    for item in children_raw or []:
+        if not isinstance(item, dict):
+            continue
+        children.append({
+            "uid": str(item.get("uid") or item.get("student_uuid") or ""),
+            "name": str(item.get("name") or ""),
+            "school": str(item.get("school_name") or ""),
+            "grade": str(item.get("grade_name") or ""),
+            "class": str(item.get("class_name") or ""),
+            "studentNumber": str(item.get("student_number") or ""),
+        })
+    if getattr(args, "json", False):
+        emit_json({
+            "ok": True,
+            "baseUrl": client.base_url,
+            "parent": {"name": parent_name, "mobile": parent_mobile},
+            "children": children,
+        })
+        return 0
+    print(f"学校接口：{client.base_url}")
+    print(f"登录方式：{'--token / XX_TOKEN（未落盘）' if credentials.explicit else str(session_path())}")
+    print(f"家长：{parent_name or '(未返回)'}（{parent_mobile or '-'}）")
+    if not children:
+        print("这个账号下没有绑定孩子，或学校接口没有返回学生列表。")
+        return 0
+    print(f"孩子（{len(children)} 个）：")
+    for child in children:
+        parts = [child["name"] or child["uid"], child["school"], child["grade"], child["class"]]
+        detail = " / ".join(part for part in parts if part)
+        print(f"  - {detail}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 命令：list
+# ---------------------------------------------------------------------------
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    bundle = resolve_bundle(args.bundle)
+    refs, problems = load_refs(bundle, strict=False)
+    fetched = load_fetched(bundle)
+    manifest: Optional[Dict[str, Any]]
+    try:
+        manifest = load_manifest(bundle)
+    except UsageError as exc:
+        manifest = None
+        problems = list(problems) + [exc.message]
+    selected = select_refs(refs, args)
+    hash_cache: Dict[str, Optional[str]] = {}
+
+    rows: List[Dict[str, Any]] = []
+    for ref in selected:
+        if not ref.valid:
+            rows.append({
+                "refId": ref.ref_id or "(无 refId)",
+                "kind": ref.kind,
+                "paperKey": ref.paper_key,
+                "target": "",
+                "status": "invalid",
+                "problem": "；".join(ref.errors),
+            })
+            continue
+        try:
+            target_abs = ref_target(ref, bundle / MEDIA_DIRNAME)
+        except ValueError as exc:
+            rows.append({
+                "refId": ref.ref_id,
+                "kind": ref.kind,
+                "paperKey": ref.paper_key,
+                "target": "",
+                "status": "invalid",
+                "problem": str(exc),
+            })
+            continue
+        status, record = fetched_status(ref, bundle, fetched, hash_cache)
+        if status == "missing" and ref.unavailable:
+            status = "unavailable"
+        shown_target = target_abs
+        if record:
+            shown_target = resolve_record_path(bundle, str(record.get("path")))
+        rows.append({
+            "refId": ref.ref_id,
+            "kind": ref.kind,
+            "paperKey": ref.paper_key,
+            "page": ref.page,
+            "questionNumber": ref.question_number,
+            "target": display_path(shown_target, bundle),
+            "status": status,
+            "bytes": int(record.get("bytes") or 0) if record else 0,
+        })
+
+    if getattr(args, "missing", False):
+        rows = [row for row in rows if row["status"] != "fetched"]
+
+    counts = {
+        "selected": len(rows),
+        "fetched": sum(1 for row in rows if row["status"] == "fetched"),
+        "missing": sum(1 for row in rows if row["status"] == "missing"),
+        "unavailable": sum(1 for row in rows if row["status"] == "unavailable"),
+        "stale": sum(1 for row in rows if row["status"] == "stale"),
+        "invalid": sum(1 for row in rows if row["status"] == "invalid"),
+    }
+    expected_count = None
+    if isinstance(manifest, dict) and isinstance(manifest.get("media"), dict):
+        expected_count = manifest["media"].get("expectedCount")
+
+    if getattr(args, "json", False):
+        emit_json({
+            "ok": True,
+            "bundle": str(bundle),
+            "out": str(bundle / MEDIA_DIRNAME),
+            "expectedCount": expected_count,
+            "counts": counts,
+            "refs": rows,
+            "warnings": problems + fetched.problems,
+        })
+        return 0
+
+    print(f"导出包：{bundle}")
+    if expected_count is not None:
+        print(f"manifest 声明引用数：{expected_count}；refs.jsonl 实际读取：{len(refs)} 条")
+    print(f"筛选后 {counts['selected']} 条：已取 {counts['fetched']}，未取 "
+          f"{counts['missing']}，学校已删除 {counts['unavailable']}，"
+          f"记录失效 {counts['stale']}，无效 {counts['invalid']}")
+    symbols = {"fetched": "✓", "missing": "·", "stale": "!", "invalid": "x", "unavailable": "-"}
+    for row in rows:
+        if row["status"] == "invalid":
+            print(f"  x {row['refId']}  [无效] {row.get('problem', '')}")
+            continue
+        label = f"第 {row['page']} 页" if row.get("page") else f"第 {row.get('questionNumber')} 题"
+        suffix = ""
+        if row.get("bytes"):
+            suffix = f"  {row['bytes']} 字节"
+        print(f"  {symbols.get(row['status'], '·')} {row['refId']}  {label}  -> {row['target']}{suffix}")
+    if problems:
+        print("\n警告：refs.jsonl 里有问题（建议先运行 doctor）：")
+        for problem in problems[:5]:
+            print(f"  - {problem}")
+    if fetched.problems:
+        print("\n警告：fetched.jsonl 里有问题：")
+        for problem in fetched.problems[:5]:
+            print(f"  - {problem}")
+    if counts["missing"] or counts["stale"]:
+        print("\n提示：取图命令示例：")
+        print("  xiaoxian-media fetch --bundle . --ref <refId> --json")
+        print("  xiaoxian-media fetch --bundle . --paper <paperKey> --pages 1-3 --json")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 命令：fetch
+# ---------------------------------------------------------------------------
+
+
+def build_plan(selected: List[Ref], out_root: Path, bundle: Path, args: argparse.Namespace
+               ) -> Tuple[List[PlanEntry], List[str]]:
+    plan: List[PlanEntry] = []
+    hash_cache: Dict[str, Optional[str]] = {}
+    fetched = load_fetched(bundle)
+    warnings: List[str] = []
+    for ref in selected:
+        target = ref_target(ref, out_root)
+        entry = PlanEntry(ref=ref, target=target)
+        if not ref.valid:
+            entry.skip = False
+            warnings.append(f"{ref.ref_id or '(无 refId)'} 无效：{'；'.join(ref.errors)}")
+        elif ref.unavailable:
+            # 导出时已确认学校列表里没有这张卷：不发请求，直接跳过并计入 unavailable。
+            entry.skip = True
+            entry.skip_reason = "导出时标记为不可用（学校列表中已无此卷）"
+        elif not getattr(args, "force", False):
+            status, record = fetched_status(ref, bundle, fetched, hash_cache)
+            if status == "fetched" and record is not None:
+                # fetched.jsonl 是权威记录：文件在、sha256 对得上就跳过（--force 才重取）。
+                entry.skip = True
+                entry.skip_reason = "已取且 sha256 一致"
+        plan.append(entry)
+    return plan, warnings
+
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    bundle = resolve_bundle(args.bundle)
+    refs, problems = load_refs(bundle, strict=True)
+    selected = select_refs(refs, args)
+    if not selected:
+        raise UsageError("这个导出包里没有可取的图片引用（media/refs.jsonl 为空）。")
+
+    pages_filter = parse_pages_spec(getattr(args, "pages", None))
+    if pages_filter is not None:
+        filtered: List[Ref] = []
+        for ref in selected:
+            if ref.kind == "paper_page":
+                if ref.page in pages_filter:
+                    filtered.append(ref)
+            else:
+                filtered.append(ref)
+        selected = filtered
+        if not selected:
+            raise UsageError("按 --pages 过滤后没有可取的引用。")
+
+    out_raw = getattr(args, "out", None)
+    out_root = Path(out_raw).expanduser() if out_raw else (bundle / MEDIA_DIRNAME)
+    if not out_root.is_absolute():
+        out_root = Path.cwd() / out_root
+
+    plan, warnings = build_plan(selected, out_root, bundle, args)
+    for warning in warnings:
+        sys.stderr.write(f"[警告] {warning}\n")
+    if warnings:
+        sys.stderr.flush()
+
+    to_fetch = [entry for entry in plan if not entry.skip]
+    pages_planned = sum(1 for entry in to_fetch if entry.ref.kind == "paper_page")
+    refs_planned = len(to_fetch)
+    if pages_planned > MAX_PAGES_PER_FETCH:
+        raise UsageError(
+            f"本次要取 {pages_planned} 页，超过单次上限 {MAX_PAGES_PER_FETCH} 页。"
+            "请用 --pages 分批，例如 --pages 1-25 再取 26-50。"
+        )
+    if refs_planned > MAX_IMAGES_PER_FETCH:
+        raise UsageError(
+            f"本次要取 {refs_planned} 个引用，超过单次上限 {MAX_IMAGES_PER_FETCH} 张。"
+            "请用 --paper / --ref / --pages 分批。"
+        )
+
+    if getattr(args, "dry_run", False):
+        return emit_dry_run(args, bundle, out_root, plan)
+
+    skipped = [entry for entry in plan if entry.skip]
+    if not to_fetch:
+        return emit_fetch_result(args, bundle, out_root, plan, [], skipped, [], 0)
+
+    credentials = resolve_credentials(args)
+    assert credentials is not None
+    client = client_for(args, credentials)
+    jobs = group_jobs(to_fetch)
+    budget = ImageBudget(MAX_IMAGES_PER_FETCH)
+    log_debug(args, f"jobs={len(jobs)} refs={len(to_fetch)}")
+
+    if not getattr(args, "json", False):
+        print(f"开始取图：{len(to_fetch)} 个引用、{len(jobs)} 次接口调用；"
+              f"请求间隔 ≥{int(REQUEST_INTERVAL * 1000)}ms、并发 ≤{MAX_CONCURRENCY}。")
+
+    results: List[EntryResult] = []
+    job_errors: List[CliError] = []
+    with ThreadPoolExecutor(max_workers=min(MAX_CONCURRENCY, max(1, len(jobs)))) as pool:
+        future_map = {pool.submit(run_job, client, job, budget): job for job in jobs}
+        for future in as_completed(future_map):
+            job = future_map[future]
+            try:
+                results.extend(future.result())
+            except CliError as exc:
+                job_errors.append(exc)
+                for entry in job.entries:
+                    results.append(EntryResult(
+                        entry, error_code=exc.code, error_message=exc.message
+                    ))
+
+    successes: List[EntryResult] = []
+    failures: List[EntryResult] = []
+    fetched_records: List[Dict[str, Any]] = []
+    seen_record_keys: Set[Tuple[str, str]] = set()
+    for result in results:
+        if result.ok and result.record is not None:
+            actual_target = result.target or result.entry.target
+            result.record["path"] = bundle_relative(bundle, actual_target)
+            key = (result.record["refId"], result.record["path"])
+            if key in seen_record_keys:
+                continue
+            seen_record_keys.add(key)
+            fetched_records.append(result.record)
+            successes.append(result)
+        else:
+            failures.append(result)
+
+    if fetched_records:
+        append_jsonl(bundle / MEDIA_DIRNAME / FETCHED_FILENAME, fetched_records)
+    failed_records = [{
+        "refId": result.entry.ref.ref_id,
+        "code": result.error_code or "FAILED",
+        "message": result.error_message or "",
+        "at": now_iso(),
+    } for result in failures]
+    if failed_records:
+        append_jsonl(bundle / MEDIA_DIRNAME / FAILED_FILENAME, failed_records)
+
+    # 全局性错误（未取到任何图且每次接口调用都失败）优先用明确退出码。
+    if not successes and job_errors:
+        fatal = job_errors[0]
+        if isinstance(fatal, AuthRequired):
+            raise AuthRequired(fatal.message, code=fatal.code, hint=fatal.hint)
+        if isinstance(fatal, RequestMismatch):
+            # 引用与账号/学校数据不匹配：重试不会变好，按参数错误返回（退出码 2）。
+            raise RequestMismatch(fatal.message, code=fatal.code)
+        if isinstance(fatal, UpstreamError):
+            raise UpstreamError(fatal.message, code=fatal.code)
+
+    # 全部失败且都是"请求本身不对"时，同样按参数错误处理，避免被当成接口抖动重试。
+    if not successes and failures and all(
+            str(result.error_code or "").startswith("REQUEST_") for result in failures):
+        first = failures[0]
+        raise RequestMismatch(first.error_message or "学校侧找不到该学生/试卷的成绩数据。",
+                              code=first.error_code or "REQUEST_UNKNOWN_STUDENT")
+
+    exit_code = 0 if not failures else 5
+    return emit_fetch_result(args, bundle, out_root, plan, successes, skipped,
+                             failures, exit_code)
+
+
+def emit_dry_run(args: argparse.Namespace, bundle: Path, out_root: Path,
+                 plan: List[PlanEntry]) -> int:
+    planned = [entry for entry in plan if not entry.skip]
+    skipped = [entry for entry in plan if entry.skip]
+    if getattr(args, "json", False):
+        emit_json({
+            "ok": True,
+            "dryRun": True,
+            "bundle": str(bundle),
+            "out": str(out_root),
+            "counts": {
+                "selected": len(plan),
+                "toFetch": len(planned),
+                "skipped": len(skipped),
+            },
+            "plan": [{
+                "refId": entry.ref.ref_id,
+                "kind": entry.ref.kind,
+                "target": display_path(entry.target, bundle),
+                "status": "skip" if entry.skip else "fetch",
+                "reason": entry.skip_reason,
+            } for entry in plan],
+        })
+        return 0
+    mode = "（--force）" if getattr(args, "force", False) else ""
+    print(f"[dry-run] 计划取 {len(planned)} 个引用、跳过 {len(skipped)} 个{mode}；"
+          "不联网、不登录、不写文件。")
+    print(f"导出包：{bundle}")
+    print(f"输出目录：{out_root}")
+    for entry in plan:
+        status = "skip" if entry.skip else "fetch"
+        reason = f"（{entry.skip_reason}）" if entry.skip_reason else ""
+        print(f"  {status:5s} {entry.ref.ref_id}  -> {display_path(entry.target, bundle)}{reason}")
+    print("提示：去掉 --dry-run 即执行；首次使用先运行 `xiaoxian-media login --username <学校账号>`。")
+    return 0
+
+
+def emit_fetch_result(args: argparse.Namespace, bundle: Path, out_root: Path,
+                      plan: List[PlanEntry], successes: List[EntryResult],
+                      skipped: List[PlanEntry], failures: List[EntryResult],
+                      exit_code: int) -> int:
+    total_bytes = sum(int(result.record.get("bytes") or 0) for result in successes
+                      if result.record)
+    unique_refs = len({result.entry.ref.ref_id for result in successes})
+    if getattr(args, "json", False):
+        emit_json({
+            "ok": exit_code == 0,
+            "dryRun": False,
+            "bundle": str(bundle),
+            "out": str(out_root),
+            "counts": {
+                "selected": len(plan),
+                "fetched": unique_refs,
+                "files": len(successes),
+                "skipped": len(skipped),
+                "unavailable": sum(1 for entry in skipped if entry.ref.unavailable),
+                "failed": len(failures),
+                "bytes": total_bytes,
+            },
+            "files": [{
+                "refId": result.record["refId"],
+                "path": str(result.record["path"]),
+                "bytes": int(result.record["bytes"]),
+                "sha256": str(result.record["sha256"]),
+                "kind": result.entry.ref.kind,
+            } for result in successes if result.record],
+            "skipped": [{
+                "refId": entry.ref.ref_id,
+                "path": display_path(entry.target, bundle),
+                "reason": entry.skip_reason,
+            } for entry in skipped],
+            "failed": [{
+                "refId": result.entry.ref.ref_id,
+                "code": result.error_code or "FAILED",
+                "message": result.error_message or "",
+            } for result in failures],
+        })
+        return exit_code
+
+    print(f"完成：已取 {unique_refs} 个引用 / {len(successes)} 个文件"
+          f"（{total_bytes} 字节），跳过 {len(skipped)}，失败 {len(failures)}。")
+    for result in successes:
+        if not result.record:
+            continue
+        print(f"  ✓ {result.record['refId']}  -> {result.record['path']}"
+              f"（{result.record['bytes']} 字节）")
+    for entry in skipped:
+        print(f"  · 跳过 {entry.ref.ref_id}（{entry.skip_reason}）")
+    for result in failures:
+        print(f"  ✗ {result.entry.ref.ref_id}  [{result.error_code}] {result.error_message}")
+    print(f"已取清单：{bundle / MEDIA_DIRNAME / FETCHED_FILENAME}")
+    if failures:
+        print(f"失败清单：{bundle / MEDIA_DIRNAME / FAILED_FILENAME}"
+              "（重跑同一命令只会补失败项）")
+    print("隐私提醒：图片可能包含孩子手写姓名/学号，请只在本机查看与分析，不要上传或外传。")
+    return exit_code
+
+
+# ---------------------------------------------------------------------------
+# 命令：doctor
+# ---------------------------------------------------------------------------
+
+
+def emit_doctor(args: argparse.Namespace, bundle: Optional[Path], checks: List[Dict[str, str]],
+                exit_code: int, error: Optional[CliError] = None) -> int:
+    summary = {
+        "ok": sum(1 for check in checks if check["status"] == "OK"),
+        "warn": sum(1 for check in checks if check["status"] == "WARN"),
+        "fail": sum(1 for check in checks if check["status"] == "FAIL"),
+        "skip": sum(1 for check in checks if check["status"] == "SKIP"),
+    }
+    if getattr(args, "json", False):
+        payload: Dict[str, Any] = {
+            "ok": exit_code == 0,
+            "bundle": str(bundle) if bundle else None,
+            "checks": checks,
+            "summary": summary,
+        }
+        if error is not None:
+            payload["error"] = {"code": error.code, "message": error.message}
+            if error.hint:
+                payload["error"]["hint"] = error.hint
+        emit_json(payload)
+        return exit_code
+    print(f"doctor：{bundle if bundle else '(未指定 bundle)'}")
+    symbols = {"OK": "OK", "WARN": "WARN", "FAIL": "FAIL", "SKIP": "SKIP"}
+    for check in checks:
+        print(f"  [{symbols.get(check['status'], check['status'])}] {check['name']}：{check['detail']}")
+    print(f"检查结果：OK {summary['ok']}，WARN {summary['warn']}，"
+          f"FAIL {summary['fail']}，SKIP {summary['skip']}")
+    if error is not None:
+        text = f"错误：{error.message}"
+        if error.hint:
+            text += f"\n提示：{error.hint}"
+        print(text, file=sys.stderr)
+    return exit_code
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    bundle: Optional[Path] = None
+    checks: List[Dict[str, str]] = []
+
+    def add(name: str, status: str, detail: str) -> None:
+        checks.append({"name": name, "status": status, "detail": detail})
+
+    try:
+        bundle = resolve_bundle(args.bundle)
+    except UsageError as exc:
+        return emit_doctor(args, None, checks, exc.exit_code, exc)
+    add("bundle", "OK", str(bundle))
+
+    local_failed = False
+    try:
+        refs, problems = load_refs(bundle, strict=False)
+    except UsageError as exc:
+        add("refs", "FAIL", exc.message)
+        return emit_doctor(args, bundle, checks, 2, exc)
+    invalid = [ref for ref in refs if not ref.valid]
+    if problems or invalid:
+        detail = f"{len(refs)} 条引用，{len(invalid)} 条无效"
+        if problems:
+            detail += f"；首个问题：{problems[0]}"
+        add("refs", "FAIL", detail)
+        local_failed = True
+    elif not refs:
+        add("refs", "WARN", "refs.jsonl 里没有引用（这个导出包没有图片）")
+    else:
+        add("refs", "OK", f"{len(refs)} 条引用，kind/字段/refId 校验通过")
+
+    try:
+        manifest = load_manifest(bundle)
+    except UsageError as exc:
+        add("manifest", "FAIL", exc.message)
+        manifest = None
+        local_failed = True
+    else:
+        if manifest is None:
+            add("manifest", "WARN", "缺少 manifest.json（导出包可能不完整）")
+        else:
+            media = manifest.get("media") if isinstance(manifest.get("media"), dict) else {}
+            expected = media.get("expectedCount")
+            if expected is None:
+                add("manifest", "OK", "manifest.json 可解析")
+            else:
+                try:
+                    expected_int = int(expected)
+                except (TypeError, ValueError):
+                    add("manifest", "WARN", f"manifest.media.expectedCount 不是整数：{expected!r}")
+                else:
+                    if expected_int != len(refs):
+                        add("manifest", "WARN",
+                            f"manifest.media.expectedCount={expected_int}，refs.jsonl 实际 {len(refs)} 条")
+                    else:
+                        add("manifest", "OK", f"manifest 可解析，媒体引用数一致（{expected_int}）")
+
+    fetched = load_fetched(bundle)
+    if fetched.problems:
+        add("fetched", "WARN", f"{len(fetched.problems)} 处问题：{fetched.problems[0]}")
+    elif not fetched.records:
+        add("fetched", "SKIP", "还没有取过图（缺少 media/fetched.jsonl 或为空）")
+    else:
+        missing_files = 0
+        mismatched = 0
+        seen_paths: Dict[str, Dict[str, Any]] = {}
+        for record in fetched.records:
+            seen_paths[str(record.get("path"))] = record
+        for raw_path, record in seen_paths.items():
+            target = resolve_record_path(bundle, raw_path)
+            if not target.is_file():
+                missing_files += 1
+                continue
+            try:
+                if sha256_file(target) != str(record.get("sha256")):
+                    mismatched += 1
+            except OSError:
+                missing_files += 1
+        if missing_files or mismatched:
+            add("fetched", "WARN",
+                f"{len(fetched.records)} 条记录；文件缺失 {missing_files} 个、sha256 不一致 {mismatched} 个")
+        else:
+            add("fetched", "OK", f"{len(fetched.records)} 条记录，文件与 sha256 全部一致")
+
+    checksums = bundle / "checksums.sha256"
+    add("checksums", "OK" if checksums.is_file() else "WARN",
+        "存在 checksums.sha256" if checksums.is_file() else "缺少 checksums.sha256（无法整包校验）")
+
+    if local_failed:
+        return emit_doctor(args, bundle, checks, 2)
+
+    # -- 会话 -----------------------------------------------------------
+    credentials: Optional[Credentials] = None
+    session_file = session_path()
+    try:
+        credentials = resolve_credentials(args, required=False)
+    except UsageError as exc:
+        add("session", "FAIL", exc.message)
+        return emit_doctor(args, bundle, checks, 3, AuthRequired(exc.message, code="SESSION_CORRUPT"))
+    if credentials is None:
+        add("session", "FAIL", "本机没有登录会话")
+        return emit_doctor(
+            args, bundle, checks, 3,
+            AuthRequired("本机还没有登录会话。先运行 `xiaoxian-media login --username <学校账号>`。"),
+        )
+    if credentials.explicit:
+        add("session", "OK", f"使用 --token / XX_TOKEN / --token-file（{mask_token(credentials.token)}，未落盘）")
+    else:
+        mode_text = ""
+        if session_file.exists():
+            try:
+                mode = stat.S_IMODE(session_file.stat().st_mode)
+                mode_text = f"，权限 {oct(mode)[2:]}"
+                if mode & 0o077:
+                    add("session-permissions", "WARN", f"{session_file} 权限应设为 600（当前 {oct(mode)[2:]}）")
+                else:
+                    add("session-permissions", "OK", f"session.json 权限 600{mode_text}")
+            except OSError:
+                add("session-permissions", "WARN", "无法读取 session.json 权限")
+        add("session", "OK", f"已保存的会话（{mask_token(credentials.token)}{mode_text}）")
+
+    if getattr(args, "offline", False):
+        add("network", "SKIP", "--offline：跳过接口可达性检查")
+        add("session-valid", "SKIP", "--offline：跳过会话有效性检查")
+        return emit_doctor(args, bundle, checks, 0)
+
+    assert credentials is not None
+    client = client_for(args, credentials, timeout=min(JSON_TIMEOUT, 14.0))
+    try:
+        status = client.probe(timeout=5.0)
+        add("network", "OK", f"学校接口可达（HTTP {status}）")
+    except CliError as exc:
+        add("network", "SKIP", f"接口可达性检查未完成：{exc.message}（离线环境可忽略）")
+        add("session-valid", "SKIP", "网络不可达，未校验会话")
+        return emit_doctor(args, bundle, checks, 4, exc)
+
+    try:
+        data = client.request_json("GET", "/students/list/parent")
+        payload = data if isinstance(data, dict) else {}
+        children = payload.get("student_data") or []
+        name = str(payload.get("parent_name") or "")
+        add("session-valid", "OK", f"会话有效；家长 {name or '(未返回)'}，孩子 {len(children)} 个")
+    except AuthRequired as exc:
+        add("session-valid", "FAIL", f"登录态失效：{exc.message}")
+        return emit_doctor(args, bundle, checks, 3, exc)
+    except CliError as exc:
+        add("session-valid", "SKIP", f"无法校验会话：{exc.message}")
+        return emit_doctor(args, bundle, checks, 4, exc)
+
+    return emit_doctor(args, bundle, checks, 0)
+
+
+# ---------------------------------------------------------------------------
+# argparse
+# ---------------------------------------------------------------------------
+
+
+def add_common_options(parser: argparse.ArgumentParser, *, include_token: bool = True,
+                       defaults_visible: bool = True) -> None:
+    def default():
+        return None if defaults_visible else argparse.SUPPRESS
+
+    if include_token:
+        parser.add_argument(
+            "--token", default=default(), metavar="TOKEN",
+            help="直接提供 access_token（等价于 XX_TOKEN；不会写入磁盘）",
+        )
+        parser.add_argument(
+            "--token-file", default=default(), metavar="PATH",
+            help="从文件读取 access_token（一行 token，或含 access_token 的 JSON）",
+        )
+    parser.add_argument(
+        "--base-url", default=default(), metavar="URL",
+        help=f"学校接口地址（默认 {DEFAULT_BASE_URL}，也可用 XX_BASE_URL）",
+    )
+    parser.add_argument(
+        "--verbose", default=False if defaults_visible else argparse.SUPPRESS,
+        action="store_true", help="输出调试信息（不含 token/签名 URL）",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="xiaoxian-media",
+        description=(
+            "「小闲」导出包内的按需取图 CLI：登录学校账号后，按 media/refs.jsonl 的引用\n"
+            "现取原卷页图与题目图片。只依赖 Python 3.9+ 标准库。\n"
+            "签名 URL 不落盘、不打印、不进 --json；token 只存 ~/.xiaoxian/session.json（0600）。"
+        ),
+        epilog=(
+            "常用示例：\n"
+            "  xiaoxian-media login --username 13800138000\n"
+            "  xiaoxian-media list --bundle . --missing\n"
+            "  xiaoxian-media fetch --bundle . --paper c1:2e44 --pages 1-3 --json\n"
+            "  xiaoxian-media fetch --bundle . --ref question:c1:2e44:2.3:stem\n"
+            "  xiaoxian-media doctor --bundle .\n"
+            "\n"
+            "退出码：0 成功；2 参数错误；3 需要登录；4 接口不可用；5 部分失败。"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=f"xiaoxian-media {VERSION}")
+    add_common_options(parser, defaults_visible=True)
+    subparsers = parser.add_subparsers(dest="command", metavar="<command>")
+    subparsers.required = True
+
+    login = subparsers.add_parser(
+        "login", help="登录学校账号（人工输入密码与图形验证码）",
+        description="用学校账号登录。密码只在当次使用、不落盘；验证码需要人工看图输入。",
+    )
+    add_common_options(login, include_token=False, defaults_visible=False)
+    login.add_argument("--username", metavar="账号", help="学校账号（手机号/学号；也可用 XX_USERNAME）")
+    login.add_argument("--password", metavar="密码", help="不推荐：仅用于自动化；一般省略以交互式输入")
+    login.add_argument("--json", action="store_true", help="输出机器可读结果")
+    login.set_defaults(func=cmd_login)
+
+    logout = subparsers.add_parser("logout", help="删除本机保存的会话（不会动导出包）")
+    add_common_options(logout, include_token=False, defaults_visible=False)
+    logout.add_argument("--json", action="store_true", help="输出机器可读结果")
+    logout.set_defaults(func=cmd_logout)
+
+    whoami = subparsers.add_parser("whoami", help="查看登录账号与孩子列表")
+    add_common_options(whoami, defaults_visible=False)
+    whoami.add_argument("--json", action="store_true", help="输出机器可读结果")
+    whoami.set_defaults(func=cmd_whoami)
+
+    listing = subparsers.add_parser("list", help="列出导出包里的图片引用与已取状态")
+    add_common_options(listing, defaults_visible=False)
+    listing.add_argument("--bundle", required=True, metavar="DIR", help="导出包目录（解压后的目录）")
+    listing.add_argument("--ref", dest="refs", action="append", default=[], metavar="ID",
+                         help="只看某个 refId（可多次给）")
+    listing.add_argument("--paper", dest="papers", action="append", default=[], metavar="KEY",
+                         help="只看某卷（paperKey 或 answerUID，可多次给）")
+    listing.add_argument("--missing", action="store_true", help="只列出还没取到的引用")
+    listing.add_argument("--json", action="store_true", help="输出机器可读结果")
+    listing.set_defaults(func=cmd_list)
+
+    fetch = subparsers.add_parser("fetch", help="按引用取图（下载到导出包 media/images/ 下）")
+    add_common_options(fetch, defaults_visible=False)
+    fetch.add_argument("--bundle", required=True, metavar="DIR", help="导出包目录（解压后的目录）")
+    fetch.add_argument("--ref", dest="refs", action="append", default=[], metavar="ID",
+                       help="取某个 refId 的图（可多次给；优先级高于 --paper）")
+    fetch.add_argument("--paper", dest="papers", action="append", default=[], metavar="KEY",
+                       help="取某卷的全部页图与题图（paperKey 或 answerUID，可多次给）")
+    fetch.add_argument("--pages", metavar="all|1-3",
+                       help="只取指定页码的整卷页图（all / 1-3 / 1,3,5；题图不受影响）")
+    fetch.add_argument("--out", metavar="DIR",
+                       help="图片输出根目录（默认 <bundle>/media；图片在其 images/ 下）")
+    fetch.add_argument("--dry-run", dest="dry_run", action="store_true",
+                       help="只输出取图计划（不联网、不登录、不写文件）")
+    fetch.add_argument("--force", action="store_true", help="忽略 fetched.jsonl 记录，强制重取")
+    fetch.add_argument("--json", action="store_true", help="输出机器可读结果（不含签名 URL）")
+    fetch.set_defaults(func=cmd_fetch)
+
+    doctor = subparsers.add_parser("doctor", help="自检：导出包、引用、会话、接口可达性")
+    add_common_options(doctor, defaults_visible=False)
+    doctor.add_argument("--bundle", required=True, metavar="DIR", help="导出包目录")
+    doctor.add_argument("--offline", action="store_true", help="只做本地检查，跳过联网检查")
+    doctor.add_argument("--json", action="store_true", help="输出机器可读结果")
+    doctor.set_defaults(func=cmd_doctor)
+
+    return parser
+
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+
+
+def emit_error(args: argparse.Namespace, exc: CliError) -> None:
+    if getattr(args, "json", False):
+        payload: Dict[str, Any] = {
+            "ok": False,
+            "error": {"code": exc.code, "message": exc.message},
+        }
+        if exc.hint:
+            payload["error"]["hint"] = exc.hint
+        emit_json(payload)
+    else:
+        text = f"错误：{exc.message}"
+        if exc.hint:
+            text += f"\n提示：{exc.hint}"
+        sys.stderr.write(text + "\n")
+        sys.stderr.flush()
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    try:
+        return int(args.func(args) or 0)
+    except CliError as exc:
+        emit_error(args, exc)
+        return exc.exit_code
+    except KeyboardInterrupt:
+        sys.stderr.write("\n已取消。\n")
+        return 130
+    except BrokenPipeError:
+        return 1
+    except Exception as exc:  # noqa: BLE001 - 顶层兜底，避免给用户抛 traceback
+        if os.environ.get("XX_DEBUG"):
+            traceback.print_exc()
+        emit_error(args, CliError(
+            f"内部错误：{type(exc).__name__}: {sanitize_error_text(exc)}",
+            code="INTERNAL",
+        ))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

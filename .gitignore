@@ -1,0 +1,32 @@
+# ---- 凭据与本地状态（绝不入库）----
+cli/.state/
+**/session.json
+*.token
+.env
+.env.*
+
+# ---- 真实账号/个人信息（家长姓名、手机号、学生数据）----
+research/real/
+
+# ---- 构建产物与安装包 ----
+build/
+delivery/*.ipa
+delivery/*.zip
+delivery/**/*.ipa
+delivery/**/*.zip
+DerivedData/
+*.xcarchive
+*.ipa
+*.dmg
+
+# ---- 系统与编辑器 ----
+.DS_Store
+**/.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# ---- Python ----
+__pycache__/
+*.pyc
+.pytest_cache/

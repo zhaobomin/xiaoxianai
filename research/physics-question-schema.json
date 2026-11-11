@@ -1,0 +1,44 @@
+{
+  "questions": {
+    "count": 29,
+    "sample": [
+      {
+        "question_number": "str",
+        "question_type": "int",
+        "ai_answer_axis": "NoneType",
+        "is_optional": "int",
+        "ques_name": "str",
+        "score": "int"
+      },
+      {
+        "question_number": "str",
+        "question_type": "int",
+        "ai_answer_axis": "NoneType",
+        "is_optional": "int",
+        "ques_name": "str",
+        "score": "int"
+      }
+    ]
+  },
+  "wrong_questions": {
+    "count": 6,
+    "sample": [
+      {
+        "question_number": "str",
+        "question_type": "int",
+        "ai_answer_axis": "NoneType",
+        "is_optional": "int",
+        "ques_name": "str",
+        "score": "int"
+      },
+      {
+        "question_number": "str",
+        "question_type": "int",
+        "ai_answer_axis": "NoneType",
+        "is_optional": "int",
+        "ques_name": "str",
+        "score": "int"
+      }
+    ]
+  }
+}

@@ -1,0 +1,50 @@
+name: XiaoXian
+options:
+  bundleIdPrefix: cn.xiaoxian.parent
+  deploymentTarget:
+    iOS: "18.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    CODE_SIGN_STYLE: Automatic
+    GENERATE_INFOPLIST_FILE: YES
+    INFOPLIST_KEY_CFBundleDisplayName: 小闲
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+    INFOPLIST_KEY_UILaunchScreen_Generation: YES
+targets:
+  XiaoXian:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - Features
+      - Core
+      - Infrastructure
+      - path: tools
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: cn.xiaoxian.parent.app
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "11"
+  XiaoXianTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies:
+      - target: XiaoXian
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: cn.xiaoxian.parent.tests
+  XiaoXianUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: XiaoXian
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: cn.xiaoxian.parent.uitests

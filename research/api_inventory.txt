@@ -1,0 +1,106 @@
+GET    /ad/videos
+        qs={tid:t,sid:n,type:a} | needAuth=false
+GET    /answerimage/
+        qs={student_id:n,paper_uuid:a}
+GET    /authorizations/gankao
+        qs={student_id:t}
+GET    /authorizations/parent/agency?
+        needAuth=false
+POST   /authorizations/parent/auth
+PUT    /authorizations/parent/auth/
+        needAuth=false
+GET    /authorizations/parent/wx?
+        needAuth=false
+GET    /authorizations/student/agency?
+        needAuth=false
+GET    /classes/v2
+        qs={school_id:t} | needAuth=false
+GET    /ext/jiading-digital-base/parent-auth
+        qs={code:t,org_code:n} | needAuth=false
+GET    /ext/jiading-digital-base/parent-auth-by-ticket
+        qs={ticket:t} | needAuth=false
+GET    /ext/talkcloud/parent/account-bind-sign
+GET    /ext/talkcloud/parent/lessons
+GET    /ext/talkcloud/parent/lessons/
+GET    /ext/tianyi/parent-auth?
+        needAuth=false
+GET    /ext/yangpu-digital-base/parent-auth
+        qs={code:t,org_code:n} | needAuth=false
+GET    /ext/yangpu-digital-base/parent-auth-by-ticket
+        qs={ticket:t} | needAuth=false
+GET    /papers/parent/
+PUT    /parent
+        body={parent_name:t}
+GET    /parentmobile/checkfull
+        qs={answer_uid:t}
+GET    /parentmobile/gradedis
+        qs={answer_uid:t,subject_id:n}
+POST   /parentmobile/homework/list
+        body={student_uuid:i.studentId,subject_ids:[i.subjectId],start_time:i.startTime,end_time:i.endTime}
+GET    /parentmobile/knowledgeanalyse
+        qs={answer_uid:t,page:n,per_page:a,subject_id:i}
+GET    /parentmobile/latest
+        qs={student_uuid:t}
+GET    /parentmobile/onlinehomework/details
+POST   /parentmobile/onlinehomework/selfscore
+POST   /parentmobile/onlinehomework/upload/url
+GET    /parentmobile/overview
+        qs={student_uuid:t}
+PUT    /parentmobile/paidstatus/
+        body={status:1}
+GET    /parentmobile/product
+        qs={student_uuid:t}
+GET    /parentmobile/questionlist
+        qs={answer_uid:t,subject_id:n}
+GET    /parentmobile/school/services
+GET    /parentmobile/schoolyears
+        qs={student_uuid:t}
+GET    /parentmobile/scoreanalyse
+        qs={answer_uid:t,subject_id:n}
+GET    /parentmobile/singlestatus
+        qs={student_uuid:t,subject_id:n,year:a}
+GET    /parentmobile/teststatus
+        qs={answer_uid:t,subject_id:n,student_uuid:a,year:i}
+GET    /parentmobile/totalscore/contribution
+        qs={student_uuid:t,report_uuid:n}
+GET    /parentmobile/totalscore/detail
+        qs={student_uuid:t,report_uuid:n}
+GET    /parentmobile/totalscore/dis
+        qs={student_uuid:t,report_uuid:n}
+GET    /parentmobile/totalscore/list
+        qs={student_uuid:t,year:n}
+GET    /parentmobile/totalscore/subjectanalyse
+        qs={student_uuid:t,report_uuid:n}
+GET    /parentmobile/totalscore/trend
+        qs={student_uuid:t,report_uuid:n,year:a}
+POST   /parentmobile/wrongbook
+GET    /parentmobile/wrongbook/list
+        qs={student_uuid:t,subject_id:n,year:a,month:i}
+GET    /parentmobile/wrongdetails
+POST   /parents/students/bind
+        qs={type:c} | body={school_id:t,class_id:n,student_number:r,student_name:a,parent_name:o,parent_mobile:s,ext_type:d,ext_id:f} | needAuth=false
+PUT    /passwords/parent
+GET    /schools
+        qs={name:t} | needAuth=false
+POST   /smscaptchas
+        body={mobile:t,type:"bind_student"} | needAuth=false
+        body={captcha_token:t,verification_code:n,mobile:r,type:"reset_password"} | needAuth=false
+PUT    /smscaptchas/
+        body={mobile:n} | needAuth=false
+        body={mobile:n} | needAuth=false
+GET    /students/info
+        qs={student_number:t,school_id:n} | needAuth=false
+GET    /students/list/parent
+PUT    /students/parent/password
+GET    /subjects
+        qs={student_id:t}
+GET    /tx-campus/mjzauth?code=
+        needAuth=false
+POST   /wechat/pay-product-jsapi
+        body={code:t,product_id:f,student_id:d,month:n,price:r}
+POST   /wechat/signature
+        body={url:t} | needAuth=false
+GET    /wechat/update-parent-openid
+        qs={code:t,appid:n}
+PUT    /yzm
+        body={captcha_token:n} | needAuth=false
